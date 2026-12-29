@@ -24,7 +24,9 @@ Immersion Tracker works alongside **Migaku**. Automatic tracking only starts whe
 - **Minimal video overlay** — an elapsed session timer with independent pause/resume, drag-to-reposition and a dedicated dashboard button (right-click also works).
 - **Configurable goal** — set a lifetime immersion target in hours (default: 1,400). Change the goal without resetting your history.
 - **Progress dashboard** — remaining time, completion percentage, daily and weekly totals, lifetime playback and study time, next milestone, seven-day activity chart and estimated completion date.
-- **Session history** — automatically capture the video title, source, session timestamps and recorded duration. BetterMelon sessions are grouped by anime by default, with cumulative playback and study totals and expandable episode sessions. Switch to the date view, or add, edit and delete entries manually.
+- **Session history** — automatically capture the video title, source, session timestamps and recorded duration. BetterMelon sessions are grouped by anime by default, with cumulative playback and study totals. Repeat sessions for the same identifiable episode or YouTube video on the same day appear as one combined row. Switch to the date view, or add, edit and delete entries manually.
+- **Anime cover and rating** — optionally look up MyAnimeList cover art and score through [Jikan](https://jikan.moe/), with a local cache and a BetterMelon episode thumbnail as fallback.
+- **Learning details** — capture BetterMelon episode difficulty, word counts, and speech statistics when exposed by the current watch page.
 - **Idle and background protection** — stop counting during inactive study pauses, hidden tabs, recognised YouTube advertisements and detected buffering. Best-effort coordination reduces double counting across tabs. Tracking pauses if another tab edits or deletes the current saved session.
 - **Import and export** — export JSON backups or CSV for spreadsheet analysis; restore or merge JSON backups without duplicating existing session IDs.
 - **Local storage** — no Immersion Tracker account, backend or telemetry. No build step or external JavaScript dependencies.
@@ -118,16 +120,22 @@ The remaining time, completion percentage, milestones and projected completion d
 
 Settings also include the **study pause idle limit** (1–30 minutes, default 5) and the option to reset the counter's position.
 
+### Anime artwork and rating
+
+Enable **MyAnimeList artwork and details** under Settings to show the cover art and MAL score in anime groups. This is off by default. The script searches the public, unofficial Jikan API using only identified anime titles (no account credentials, URLs, viewing durations or history timestamps). Matching is conservative; ambiguous or unavailable results are left blank. Successful results are cached for 30 days and failed requests are retried later. Artwork is loaded from MAL's image CDN without a referrer. Disabling the option stops new lookups and hides the MAL artwork and rating. The userscript requests permission to contact `api.jikan.moe` for this optional feature.
+
+BetterMelon's episode card supplies the learning difficulty, word counts and speech statistics independently of the MAL score. Those fields are captured when available while tracking, and old sessions do not gain episode statistics retroactively. BetterMelon's existing same-site episode thumbnail may be displayed even when MAL lookups are disabled.
+
 ## Data and backups
 
-All session data and settings are stored using the userscript manager's storage. Recorded sessions include title, source, video URL, date, start/end timestamps and separate playback/study durations.
+Session data and settings are stored using the userscript manager's storage. Recorded sessions include title, source, video URL, date, start/end timestamps, separate playback/study durations, and optional BetterMelon episode details. Optional MAL metadata is cached separately, not included in session backups.
 
 From the dashboard:
 
 - **Export JSON** — save a backup of your sessions and current goal.
 - **Export CSV** — export session records for analysis in spreadsheets.
 - **Import JSON** — restore or merge compatible backups, skipping existing session IDs. The currently configured goal is retained.
-- **Add entry / Edit / Delete** — correct records or log immersion manually.
+- **Add entry / Edit / Delete** — correct records or log immersion manually. A merged daily row shows the sum of the matching records without rewriting them. Saving an edit to that row replaces those records with one combined entry; deleting it deletes all matching sessions after confirmation. Unchanged backups retain individual records.
 
 Regular JSON backups are recommended, particularly before uninstalling the script, changing browser profiles or upgrading from the previous **Project 1400** name. Disabling or removing a userscript or browser profile may make its local history unavailable. Data is not automatically synced by Immersion Tracker.
 
@@ -151,10 +159,10 @@ Run the dependency-free synthetic regression suite with Node.js 20 or later:
 
 ```sh
 node --check migaku-immersion-tracker.user.js
-node test.cjs
+node --test test.cjs
 ```
 
-The tests exercise playback/study timing, Migaku gating, hidden tabs, buffering, navigation, persistence, counter input isolation, the configurable goal, midnight rollover, multi-tab conflicts, BetterMelon episode title extraction and anime history grouping using simulated DOM and storage. These are not live compatibility tests.
+Tests use Node's built-in test runner, independently arranged fixtures and explicit Arrange–Act–Assert sections. `test-fixture.cjs` contains the simulated DOM, clock, storage and request doubles; `test.cjs` contains named behavioural tests grouped by feature. Coverage includes timing, Migaku gating, video navigation, overlay interaction, settings, cross-tab conflicts, title/episode metadata, daily merging, and optional MAL lookup, matching, caching and error handling. They are synthetic regressions, not live browser or remote API compatibility tests.
 
 Before relying on a new version, test it on a supported video with Migaku enabled, independently pause/resume the counter, switch tabs, reload, enter/exit fullscreen, and check that your saved totals and backups are correct.
 
@@ -166,6 +174,7 @@ Before relying on a new version, test it on a supported video with Migaku enable
 - Idle detection and playback detection are approximate; the script cannot tell whether you are actively paying attention to the content.
 - Completion forecasts are estimates based on recent recorded activity, not predictions of language proficiency.
 - Other streaming services (including Netflix) and mobile browsers are not supported by this version.
+- Metadata depends on BetterMelon's exposed episode card and Jikan availability. MAL scores are community ratings, not language-learning difficulty. Missing or ambiguous lookup results are not guessed.
 - Cross-tab coordination and conflict detection are best effort, not transactional storage. When editing history, pause tracking in other tabs first.
 
 ## Related project

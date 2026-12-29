@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.2 — 2026-12-29
+
+- Add optional MyAnimeList cover art and rating via Jikan, with exact-title matching, privacy-conscious requests, caching and error backoff.
+- Capture BetterMelon episode difficulty, word counts and speech metrics with an episode-thumbnail fallback when available.
+- Combine repeat sessions of the same episode or YouTube video on the same day into one history row with cumulative time and combined edit/delete controls.
+- Preserve existing session data and backward-compatible JSON backups with optional episode metadata.
+- Refactor tests into named, isolated Arrange–Act–Assert cases with a separate browser/storage fixture and Node's built-in test runner.
+
 ## 1.3.1 — 2026-12-29
 
 - Detect BetterMelon anime names and episode numbers from the episode card or player timeline instead of the generic browser tab title.

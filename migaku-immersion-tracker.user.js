@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Immersion Tracker
 // @namespace    migaku-export
-// @version      1.3.1
+// @version      1.3.2
 // @homepageURL  https://github.com/TomBeckett/migaku-immersion-tracker
 // @supportURL   https://github.com/TomBeckett/migaku-immersion-tracker/issues
 // @updateURL    https://raw.githubusercontent.com/TomBeckett/migaku-immersion-tracker/main/migaku-immersion-tracker.user.js
@@ -21,6 +21,8 @@
 // @grant        GM_deleteValue
 // @grant        GM_listValues
 // @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @connect      api.jikan.moe
 // ==/UserScript==
 
 (() => {
@@ -42,8 +44,8 @@
   }
 
   function start() {
-  // All data stays in Violentmonkey storage; no network requests or external dependencies.
-  const VERSION = '1.3.1';
+  // Sessions stay in userscript storage. Optional MAL lookups send only a series title to Jikan.
+  const VERSION = '1.3.2';
   const APP_NAME = 'Immersion Tracker';
   const DEFAULT_GOAL_HOURS = 1400;
   const MAX_GOAL_HOURS = 100000;
@@ -56,7 +58,9 @@
   const POSITION = 'p1400.position.v1';
   const SAVE_INTERVAL = 5000;
   const SESSION_GAP = 20 * 60 * 1000;
-  const DEFAULTS = { studyIdleMinutes: 5, goalHours: DEFAULT_GOAL_HOURS };
+  const MAL_PREFIX = 'p1400.mal.v1.';
+  const MAL_TTL = 30 * 86400000, MAL_MISS_TTL = 86400000, MAL_RETRY_TTL = 3600000;
+  const DEFAULTS = { studyIdleMinutes: 5, goalHours: DEFAULT_GOAL_HOURS, malMetadata: false };
   const TAB = makeId();
   const source = /(^|\.)youtube\.com$/i.test(location.hostname) ? 'YouTube' : 'BetterMelon';
   let settings = { ...DEFAULTS, ...GM_getValue(SETTINGS, {}) };
@@ -136,8 +140,79 @@
     return (title || source + ' video').slice(0, 240);
   }
   function isGenericTitle(title) { return !title || /^(YouTube|BetterMelon|YouTube video|BetterMelon video)$/i.test(title); }
+  function shortText(value, max=120) {
+    return typeof value === 'string' ? value.replace(/\s+/g,' ').trim().slice(0,max) : '';
+  }
+  function numericText(value) {
+    const text = shortText(String(value ?? '')).replace(/,/g,'');
+    return /^\d+(?:\.\d+)?$/.test(text) ? text : '';
+  }
+  function betterMelonPoster(raw, base='https://bettermelon.ru') {
+    // Keep only BetterMelon's already-published Kitsu episode-thumbnail image
+    // URLs. Do not render arbitrary image links found in imported backups.
+    try {
+      const u = new URL(raw, base);
+      if (u.protocol !== 'https:' || !/(^|\.)bettermelon\.ru$/i.test(u.hostname) ||
+          u.username || u.password || u.port || u.pathname !== '/_next/image') return '';
+      const remote = new URL(u.searchParams.get('url') || '');
+      if (remote.origin !== 'https://media.kitsu.app' ||
+          !/^\/episodes\/thumbnails\/\d+\/original\.(?:jpe?g|png|webp)$/i.test(remote.pathname)) return '';
+      const out = new URL('/_next/image',u.origin);
+      out.searchParams.set('url',remote.origin+remote.pathname);
+      out.searchParams.set('w','384');
+      out.searchParams.set('q','75');
+      return out.href;
+    } catch { return ''; }
+  }
+  function cleanEpisodeInfo(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const episode = numericText(raw.episode);
+    if (!episode) return null;
+    const info = {
+      episode, name:shortText(raw.name,160), difficulty:shortText(raw.difficulty,40),
+      words:numericText(raw.words), uniqueWords:numericText(raw.uniqueWords),
+      speechDuration:shortText(raw.speechDuration,24), speechSpeed:numericText(raw.speechSpeed),
+      poster:betterMelonPoster(raw.poster)
+    };
+    return Object.entries(info).some(([key,value])=>key!=='episode'&&value) ? info : null;
+  }
+  function readBetterMelonDetails(title) {
+    if (source !== 'BetterMelon' || !routeAllowed()) return null;
+    const parsed = episodeTitle(title);
+    if (!parsed) return null;
+    for (const headingNode of document.querySelectorAll('[data-slot="card-header"] [data-slot="card-title"]')) {
+      const seriesNode = headingNode.querySelector('p[title]');
+      const series = shortText(seriesNode?.getAttribute('title') || seriesNode?.textContent,240);
+      const heading = Array.from(headingNode.childNodes).filter(node=>node.nodeType===3).map(node=>node.textContent).join(' ').trim();
+      const match = heading.match(/^(?:Episode\s+)?(\d+(?:\.\d+)?)\s*(?:[.:–—-]\s*(.*)|$)/i);
+      if (!match || series.toLowerCase()!==parsed.anime.toLowerCase() || match[1]!==parsed.episode) continue;
+      const info = {episode:parsed.episode,name:match[2]||''};
+      const card = headingNode.closest?.('[data-slot="card"]');
+      for (const row of card?.querySelectorAll('[data-slot="card-content"] div') || []) {
+        const children = row.children;
+        if (children.length !== 2 || children[0].tagName !== 'SPAN' || children[1].tagName !== 'SPAN') continue;
+        const label=shortText(children[0].textContent), value=shortText(children[1].textContent);
+        if (label==='Difficulty') info.difficulty=value;
+        else if (label==='Word count') info.words=value;
+        else if (/^Unique words\b/.test(label)) info.uniqueWords=value;
+        else if (label==='Speech duration') info.speechDuration=value;
+        else if (label==='Speech speed') info.speechSpeed=value;
+      }
+      const poster = document.querySelector('[data-media-player] img.vds-poster');
+      // The image refers to the current episode, not the whole series.
+      info.poster=betterMelonPoster(poster?.getAttribute('src'),location.origin);
+      return cleanEpisodeInfo(info);
+    }
+    return null;
+  }
+  function episodeInfoFor(e) {
+    if (e.source !== 'BetterMelon') return null;
+    const info=cleanEpisodeInfo(e.episode_info), episode=episodeTitle(e.title)?.episode || betterMelonRouteInfo(e.url)?.episode;
+    return info && info.episode===episode ? info : null;
+  }
+
   function recordFingerprint(e) {
-    return e ? JSON.stringify([e.id,e.title,e.source,e.url,e.day,e.started_at,e.ended_at,e.playback_ms,e.study_ms]) : null;
+    return e ? JSON.stringify([e.id,e.title,e.source,e.url,e.day,e.started_at,e.ended_at,e.playback_ms,e.study_ms,e.episode_info || null]) : null;
   }
   function checkRecordConflict() {
     if (!record || recordCheckpoint === null) return false;
@@ -195,7 +270,7 @@
   let previousKind = null, stateLabel = 'Ready', lastPosition = NaN, lastProgressAt = Date.now();
   let wasPaused = true, previousSrc = '', previousTitle = '';
   let observedDocs = new WeakSet();
-  let dashboardOpen = false, historyDirty = true, dashUpdateAt = 0;
+  let dashboardOpen = false, historyDirty = true, dashUpdateAt = 0, lastEpisodeInfoAt = 0;
   let mediaListenerAbort = null;
   let playerScan = { videos: 0, frames: 0, inaccessibleFrames: 0, shadowRoots: 0 };
   const shadowCache = new WeakMap();
@@ -206,6 +281,9 @@
       started_at: new Date(now).toISOString(), ended_at: new Date(now).toISOString(),
       playback_ms: 0, study_ms: 0
     };
+    const info = readBetterMelonDetails(record.title);
+    if(info) record.episode_info=info;
+    lastEpisodeInfoAt=now;
     recordCheckpoint = null; recordConflict = false; dirty = false; historyDirty = true;
   }
   function finishSession() {
@@ -477,6 +555,16 @@
         lastCounted = now;
       }
       previousKind = kind;
+      if (kind && record && source==='BetterMelon' && now-lastEpisodeInfoAt>=5000) {
+        lastEpisodeInfoAt=now;
+        const info=readBetterMelonDetails(currentTitle);
+        // Only store details for the session's episode. Late page hydration is
+        // allowed, but a changed episode must never overwrite an older record.
+        if (info && currentTitle===record.title) {
+          const merged={...(record.episode_info||{}),...Object.fromEntries(Object.entries(info).filter(([,v])=>v))};
+          if(JSON.stringify(merged)!==JSON.stringify(record.episode_info)){record.episode_info=merged;dirty=true;historyDirty=true;}
+        }
+      }
 
       if (dirty && (now - lastSave >= SAVE_INTERVAL || !kind)) saveRecord();
       updateOverlay(next);
@@ -559,8 +647,15 @@
     .anime-group > summary:focus-visible { outline:2px solid #70d8a5; outline-offset:2px; border-radius:10px; }
     .group-head { display:inline-flex; align-items:center; gap:8px; width:calc(100% - 20px); }
     .group-summary { margin:6px 0 0 16px; }
+    .group-overview { display:flex; gap:10px; align-items:flex-start; margin:7px 0 10px; }
+    .group-cover { width:56px; height:78px; flex:none; border-radius:6px; object-fit:cover; background:#303238; }
+    .group-info { min-width:0; flex:1; font-size:12px; color:#b5b7c1; line-height:1.45; overflow-wrap:anywhere; }
+    .group-info .entry-meta { margin:3px 0; }
+    .mal-link { color:#a9c9ff; text-decoration:none; }
+    .mal-link:hover { text-decoration:underline; }
     .group-body { padding:0 10px 4px; }
     .group-body .entry { background:#202126; }
+
     .entry { border:1px solid #303238; border-radius:11px; padding:12px; margin-bottom:8px; background:#1a1b20; }
     .entry-title { min-width:0; flex:1; overflow-wrap:anywhere; font-weight:650; line-height:1.35; }
     .entry-time { font-size:17px; font-weight:700; white-space:nowrap; font-variant-numeric:tabular-nums; }
@@ -661,6 +756,7 @@
         <div class="msg" id="goal-status" role="status"></div>
         <div class="note">Automatic tracking requires active Migaku video controls on both BetterMelon and YouTube. This requirement cannot be bypassed by clicking the timer.</div>
         <label class="setting"><span>Study pause idle limit<br><span class="muted">Minutes since last interaction while paused.</span></span><input type="number" id="idle-limit" min="1" max="30" step="1" style="width:70px"></label>
+        <label class="setting"><span><strong>MyAnimeList artwork and details</strong><br><span class="muted">Optional, via Jikan. Sends anime titles only and loads MAL cover images. Cached locally.</span></span><input type="checkbox" id="mal-metadata"></label>
         <button class="btn" id="reset-position">Reset counter position</button>
       </details></div>
       <div class="section actions"><button class="btn" id="json">Export JSON</button><button class="btn" id="csv">Export CSV</button><button class="btn" id="import">Import JSON</button><input id="import-file" type="file" accept=".json,application/json" hidden></div>
@@ -676,6 +772,7 @@
   let editId = null, editFingerprint = null, historyLimit = 30, lastHistorySignature = '', lastFocus = null;
   let historyMode = 'anime';
   const expandedGroups = new Map(), groupLimits = new Map();
+  let editGroup = null;
   function mountHost() {
     // Browsers only render descendants of the fullscreen element while fullscreen.
     const fullscreen = document.fullscreenElement;
@@ -854,6 +951,7 @@
     $('goal-hours').value=goalHours();
     $('goal-status').textContent='';
     $('idle-limit').value=clamp(Number(settings.studyIdleMinutes)||5,1,30);
+    $('mal-metadata').checked=settings.malMetadata===true;
     lastHistorySignature=''; historyDirty=true;
     updateDashboard(Date.now());
     $('close').focus();
@@ -861,7 +959,7 @@
   function closeDashboard() {
     dashboardOpen=false;
     backdrop.hidden=true;
-    $('editor').hidden=true; editId=null; editFingerprint=null;
+    $('editor').hidden=true; editId=null; editFingerprint=null; editGroup=null;
     if (lastFocus && typeof lastFocus.focus === 'function') lastFocus.focus();
   }
   $('close').onclick=closeDashboard;
@@ -888,6 +986,10 @@
   $('idle-limit').onchange=()=>{
     persistSettings({studyIdleMinutes:clamp(Math.round(Number($('idle-limit').value)||5),1,30)});
     $('idle-limit').value=settings.studyIdleMinutes;
+  };
+  $('mal-metadata').onchange=()=>{
+    persistSettings({malMetadata:$('mal-metadata').checked===true});
+    historyDirty=true;renderHistory(records());
   };
   $('reset-position').onclick=()=>{position=null;GM_deleteValue(POSITION);tick();};
   function set(id, value) { $(id).textContent=value; }
@@ -943,7 +1045,7 @@
       c.append(make('span','',d.n>0?(d.n/3600000).toFixed(1)+'h':'—'),area,make('span','',dayDate(d.key).toLocaleDateString('en-GB',{weekday:'short'})));area.append(bar);chart.append(c);
     }
     // Avoid replacing a focused history button while the user is interacting.
-    const signature=entries.map(e=>e.id+':'+Math.floor(total(e)/1000)+':'+e.title+':'+e.day+':'+e.playback_ms).join('|')+'#'+historyMode+'#'+historyLimit;
+    const signature=entries.map(e=>e.id+':'+Math.floor(total(e)/1000)+':'+e.title+':'+e.day+':'+e.playback_ms+':'+JSON.stringify(e.episode_info||null)).join('|')+'#'+historyMode+'#'+historyLimit;
     if(($('editor').hidden && !($('history').contains(shadow.activeElement))) && (historyDirty||signature!==lastHistorySignature) && (historyDirty||now-(updateDashboard.lastHistoryAt||0)>=5000)){
       renderHistory(entries);historyDirty=false;lastHistorySignature=signature;updateDashboard.lastHistoryAt=now;
     }
@@ -989,6 +1091,121 @@
     }
     return [...groups.values()];
   }
+
+  // Jikan is a public, unofficial MyAnimeList API. No account or API token
+  // is required. Only an exact title match is accepted; ambiguous results
+  // are left blank rather than displaying details for the wrong series.
+  function malTitleKey(title) {
+    return shortText(title,240).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,'');
+  }
+  function malCover(raw) {
+    try {
+      const u=new URL(raw);
+      return u.origin==='https://cdn.myanimelist.net' && /^\/images\/anime\//.test(u.pathname) && !u.username && !u.password ? u.origin+u.pathname : '';
+    } catch { return ''; }
+  }
+  function cleanMalInfo(raw) {
+    if(!raw || !Number.isSafeInteger(raw.id)||raw.id<1) return null;
+    return {
+      id:raw.id, title:shortText(raw.title,240), image:malCover(raw.image),
+      score:typeof raw.score==='number'&&raw.score>0&&raw.score<=10?raw.score:null
+    };
+  }
+  function matchMalAnime(title, results) {
+    const key=malTitleKey(title);
+    if(!key || !Array.isArray(results)) return null;
+    const matches=results.filter(item=>item && [item.title,item.title_english,item.title_japanese,
+      ...(Array.isArray(item.title_synonyms)?item.title_synonyms:[]),
+      ...(Array.isArray(item.titles)?item.titles.map(x=>x?.title):[])
+    ].some(t=>malTitleKey(t)===key));
+    const byId=[...new Map(matches.filter(x=>Number.isSafeInteger(x.mal_id)).map(x=>[x.mal_id,x])).values()];
+    // A uniquely matching TV series may be preferred over a same-title OVA.
+    const tv=byId.filter(x=>x.type==='TV');
+    const hit=byId.length===1?byId[0]:tv.length===1?tv[0]:null;
+    if(!hit) return null;
+    return cleanMalInfo({id:hit.mal_id,title:hit.title_english||hit.title,image:hit.images?.jpg?.image_url||hit.images?.webp?.image_url,
+      score:hit.score});
+  }
+  let malBusy=false, nextMalAt=0;
+  function malCacheKey(title) { return MAL_PREFIX+shortText(title,240).normalize('NFKC').toLowerCase(); }
+  function cachedMal(title) {
+    const record=GM_getValue(malCacheKey(title),null);
+    return record && Number.isFinite(record.until) && record.until>Date.now() ? record : null;
+  }
+  function requestMal(title) {
+    if(settings.malMetadata!==true || !dashboardOpen || document.visibilityState!=='visible' ||
+       malBusy || Date.now()<nextMalAt || cachedMal(title) || !malTitleKey(title) ||
+       typeof GM_xmlhttpRequest!=='function')return;
+    malBusy=true;nextMalAt=Date.now()+1600;
+    const key=malCacheKey(title);
+    let completed=false;
+    const finish=(info,ttl)=>{
+      if(completed)return;completed=true;malBusy=false;
+      GM_setValue(key,{until:Date.now()+ttl,info});
+      historyDirty=true;
+      // Keep requests sequential and refresh only while the dashboard is open.
+      setTimeout(()=>{if(dashboardOpen && document.visibilityState==='visible'){historyDirty=true;updateDashboard();}},1800);
+    };
+    try {
+      GM_xmlhttpRequest({method:'GET',url:'https://api.jikan.moe/v4/anime?q='+encodeURIComponent(title)+'&sfw=true&limit=20',
+        anonymous:true,timeout:12000,
+        onload:response=>{
+          if(response.status!==200){finish(null,MAL_RETRY_TTL);return;}
+          try{
+            const data=JSON.parse(response.responseText), info=matchMalAnime(title,data.data);
+            finish(info,info?MAL_TTL:MAL_MISS_TTL);
+          }catch{finish(null,MAL_RETRY_TTL);}
+        },
+        onerror:()=>finish(null,MAL_RETRY_TTL),ontimeout:()=>finish(null,MAL_RETRY_TTL),onabort:()=>finish(null,MAL_RETRY_TTL)
+      });
+    } catch { finish(null,MAL_RETRY_TTL); }
+  }
+  function episodeMetrics(info, full=false) {
+    if(!info)return '';
+    const parts=[];
+    if(info.difficulty)parts.push('Difficulty: '+info.difficulty);
+    if(info.words)parts.push(Number(info.words).toLocaleString('en-GB')+' words');
+    if(full&&info.uniqueWords)parts.push(Number(info.uniqueWords).toLocaleString('en-GB')+' unique');
+    if(full&&info.speechDuration)parts.push(info.speechDuration+' speech');
+    if(full&&info.speechSpeed)parts.push('Speech speed '+info.speechSpeed);
+    return parts.join(' · ');
+  }
+  function groupOverview(group) {
+    if(!group.key.startsWith('anime:'))return null;
+    const episodeIds=new Set(group.entries.map(({e})=>episodeTitle(e.title)?.episode || betterMelonRouteInfo(e.url)?.episode).filter(Boolean));
+    const latest=group.entries.map(({e})=>episodeInfoFor(e)).find(Boolean);
+    const fallback=group.entries.map(({e})=>episodeInfoFor(e)?.poster).find(Boolean)||'';
+    const identified=group.entries.some(({e})=>episodeTitle(e.title)?.anime.toLowerCase()===group.label.toLowerCase());
+    const enabled=settings.malMetadata===true && identified;
+    const cache=enabled?cachedMal(group.label):null;
+    const mal=enabled?cleanMalInfo(cache?.info):null;
+    if(enabled&&!cache)requestMal(group.label);
+    const row=make('div','group-overview'), copy=make('div','group-info');
+    const artwork=mal?.image||fallback;
+    if(artwork){
+      const img=make('img','group-cover');
+      img.alt=mal?.image?group.label+' cover':group.label+' episode thumbnail';
+      img.loading='lazy';img.referrerPolicy='no-referrer';
+      img.onerror=()=>{if(mal?.image&&fallback&&img.src!==fallback){img.src=fallback;return;}img.hidden=true;};
+      img.src=artwork;row.append(img);
+    }
+    if(mal?.score)copy.append(make('div','', 'MAL rating '+mal.score.toFixed(1)+'/10'));
+    const count=episodeIds.size;
+    if(count)copy.append(make('div','entry-meta',count+' '+(count===1?'episode':'episodes')+' tracked'));
+    if(latest){
+      const metrics=episodeMetrics(latest);
+      if(metrics)copy.append(make('div','entry-meta','Episode '+latest.episode+' · '+metrics));
+    }
+    if(mal){
+      const link=make('a','mal-link','MyAnimeList ↗');
+      link.href='https://myanimelist.net/anime/'+mal.id;link.target='_blank';link.rel='noopener noreferrer';
+      link.onclick=e=>e.stopPropagation();copy.append(link);
+    }else if(enabled){
+      copy.append(make('div','entry-meta',cache?'MAL details unavailable':'MAL details pending…'));
+    }
+    if(!row.children.length&&!copy.children.length)return null;
+    row.append(copy);return row;
+  }
   function renderEntry(e, displayTitle=e.title, showDate=false) {
     const entry=make('article','entry');
     const head=make('div','entry-head');
@@ -996,6 +1213,9 @@
     const time=x=>new Date(x).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
     const meta=make('div','entry-meta',e.source+' · '+(showDate?dayDate(e.day).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'})+' · ':'')+time(e.started_at)+'–'+time(e.ended_at)+(record?.id===e.id?' · Current session':''));
     if(e.url)meta.title=e.url;
+    const info=episodeInfoFor(e);
+    const metrics=episodeMetrics(info,true);
+    const learning=info&&(info.name||metrics)?make('div','entry-meta',[info.name,metrics].filter(Boolean).join(' · ')):null;
     const mix=make('div','mix'), play=make('div','play'), study=make('div','study');
     play.style.width=total(e)?100*e.playback_ms/total(e)+'%':'0%';
     study.style.width=total(e)?100*e.study_ms/total(e)+'%':'0%';mix.append(play,study);
@@ -1009,25 +1229,89 @@
       if(record?.id===e.id){manuallyPaused=true;finishSession();}
       GM_deleteValue(PREFIX+e.id);historyDirty=true;renderHistory(records());updateDashboard();
     };
-    parts.append(edit,del);entry.append(head,meta,mix,parts);return entry;
+    parts.append(edit,del);entry.append(head,meta);if(learning)entry.append(learning);entry.append(mix,parts);return entry;
 
+  }
+
+  function mediaIdentity(e) {
+    if(e.source==='BetterMelon'){
+      const route=betterMelonRouteInfo(e.url), parsed=episodeTitle(e.title);
+      const episode=route?.episode||parsed?.episode;
+      if(route?.id&&episode)return 'bm:'+route.id+':'+episode;
+      if(parsed)return 'bm-title:'+parsed.anime.toLowerCase()+':'+parsed.episode;
+      return 'entry:'+e.id; // Unknown titles must not be combined by guesswork.
+    }
+    if(e.source==='YouTube'){
+      try{
+        const u=new URL(e.url);
+        if(/(^|\.)youtube\.com$/i.test(u.hostname)){
+          const id=u.pathname==='/watch'?u.searchParams.get('v'):u.pathname.match(/^\/(?:shorts|live)\/([^/]+)/)?.[1];
+          if(id)return 'yt:'+id;
+        }
+      }catch{}
+    }
+    return 'entry:'+e.id;
+  }
+  function mergeDailySessions(rows) {
+    const buckets=new Map();
+    for(const row of rows){
+      const key=JSON.stringify([row.e.day,mediaIdentity(row.e)]);
+      if(!buckets.has(key))buckets.set(key,{key,day:row.e.day,rows:[],displayTitle:row.displayTitle,playback_ms:0,study_ms:0});
+      const bucket=buckets.get(key);
+      bucket.rows.push(row);
+      bucket.playback_ms+=row.e.playback_ms;
+      bucket.study_ms+=row.e.study_ms;
+      if(isGenericTitle(bucket.displayTitle)&&!isGenericTitle(row.displayTitle))bucket.displayTitle=row.displayTitle;
+    }
+    return [...buckets.values()];
+  }
+  function renderDailySession(bucket,showDate=false) {
+    if(bucket.rows.length===1){const {e,displayTitle}=bucket.rows[0];return renderEntry(e,displayTitle,showDate);}
+    const entry=make('article','entry merged-entry'), head=make('div','entry-head');
+    head.append(make('div','entry-title',bucket.displayTitle),make('span','entry-time',duration(total(bucket))));
+    const current=bucket.rows.some(({e})=>record?.id===e.id);
+    const date=dayDate(bucket.day).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'});
+    const meta=make('div','entry-meta',(showDate?date+' · ':'')+bucket.rows.length+' sessions'+(current?' · Includes current session':''));
+    const info=bucket.rows.map(({e})=>episodeInfoFor(e)).find(Boolean);
+    const metrics=episodeMetrics(info);
+    if(metrics)meta.textContent+=' · '+metrics;
+    const mix=make('div','mix'),play=make('div','play'),study=make('div','study');
+    play.style.width=100*bucket.playback_ms/(total(bucket)||1)+'%';
+    study.style.width=100*bucket.study_ms/(total(bucket)||1)+'%';
+    mix.append(play,study);
+    const parts=make('div','entry-parts');
+    parts.append(make('span','green',duration(bucket.playback_ms)+' playback'),make('span','amber',duration(bucket.study_ms)+' study'));
+    parts.append(make('span','spacer'));
+    const edit=make('button','btn subtle','Edit'), del=make('button','btn subtle danger','Delete');
+    edit.type=del.type='button';
+    edit.onclick=()=>openMergedEditor(bucket);
+    del.onclick=()=>{
+      if(!confirm('Delete this daily entry? This removes the time from all '+bucket.rows.length+' sessions.'))return;
+      const items=loadMergedRecords(bucket);
+      if(!items)return;
+      for(const e of items)GM_deleteValue(PREFIX+e.id);
+      historyDirty=true;renderHistory(records());updateDashboard();
+    };
+    parts.append(edit,del);
+    entry.append(head,meta,mix,parts);return entry;
   }
   function renderHistory(entries) {
     const list=$('history');list.replaceChildren();
     if(!entries.length)list.append(make('div','empty','No sessions yet. Start watching to record your first entry.'));
     if(historyMode==='date'){
       let lastDay=null;
-      for(const e of entries.slice(0,historyLimit)){
-        if(e.day!==lastDay){
+      const daily=mergeDailySessions(entries.map(e=>({e,displayTitle:e.title})));
+      for(const bucket of daily.slice(0,historyLimit)){
+        if(bucket.day!==lastDay){
           const row=make('div','day');
-          row.append(make('span','',e.day===dayKey()?'Today, '+dayDate(e.day).toLocaleDateString('en-GB',{day:'numeric',month:'long'}):dayDate(e.day).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric'})),
-            make('span','green',duration(sum(entries.filter(x=>x.day===e.day)))));
-          list.append(row);lastDay=e.day;
+          row.append(make('span','',bucket.day===dayKey()?'Today, '+dayDate(bucket.day).toLocaleDateString('en-GB',{day:'numeric',month:'long'}):dayDate(bucket.day).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric'})),
+            make('span','green',duration(sum(entries.filter(x=>x.day===bucket.day)))));
+          list.append(row);lastDay=bucket.day;
         }
-        list.append(renderEntry(e));
+        list.append(renderDailySession(bucket));
       }
-      $('more').hidden=entries.length<=historyLimit;
-      $('more').textContent='Show more sessions';
+      $('more').hidden=daily.length<=historyLimit;
+      $('more').textContent='Show more entries';
       return;
     }
     const groups=animeGroups(entries);
@@ -1037,6 +1321,7 @@
       head.append(make('span','entry-title',group.label),make('span','entry-time',duration(play+study)));
       const meta=make('div','group-summary');
       meta.append(make('div','entry-meta',group.entries.length+' '+(group.entries.length===1?'session':'sessions')));
+      const overview=groupOverview(group);if(overview)meta.append(overview);
       const mix=make('div','mix'), p=make('div','play'), q=make('div','study');
       p.style.width=100*play/(play+study||1)+'%';q.style.width=100*study/(play+study||1)+'%';mix.append(p,q);
       const parts=make('div','entry-parts');
@@ -1047,9 +1332,10 @@
       function populate(){
         body.replaceChildren();
         const limit=groupLimits.get(group.key)||30;
-        for(const {e,displayTitle} of group.entries.slice(0,limit)) body.append(renderEntry(e,displayTitle,true));
-        if(group.entries.length>limit){
-          const older=make('button','btn','Show more sessions');older.type='button';
+        const daily=mergeDailySessions(group.entries);
+        for(const bucket of daily.slice(0,limit))body.append(renderDailySession(bucket,true));
+        if(daily.length>limit){
+          const older=make('button','btn','Show more entries');older.type='button';
           older.onclick=()=>{groupLimits.set(group.key,limit+30);populate();};
           body.append(older);
         }
@@ -1070,7 +1356,32 @@
   }
   $('history-mode').onchange=()=>{historyMode=$('history-mode').value;historyLimit=30;renderHistory(records());historyDirty=true;};
   $('more').onclick=()=>{historyLimit+=30;renderHistory(records());historyDirty=true;};
+  function loadMergedRecords(bucket){
+    const ids=bucket.rows.map(({e})=>e.id);
+    if(record&&ids.includes(record.id)){
+      manuallyPaused=true;settle(Date.now());previousKind=null;finishSession();
+    }
+    const items=ids.map(id=>GM_getValue(PREFIX+id,null));
+    if(items.some(e=>!e || e.day!==bucket.day || mediaIdentity(e)!==mediaIdentity(bucket.rows[0].e))){
+      set('message','This daily entry changed in another tab. Refreshing history.');
+      historyDirty=true;updateDashboard();return null;
+    }
+    return items;
+  }
+  function openMergedEditor(bucket){
+    const items=loadMergedRecords(bucket);
+    if(!items)return;
+    const first=items.reduce((a,b)=>a.started_at<=b.started_at?a:b);
+    const named=items.find(e=>!isGenericTitle(e.title))||first;
+    const aggregate={...first,title:named.title,ended_at:items.reduce((last,e)=>e.ended_at>last?e.ended_at:last,first.ended_at),
+      playback_ms:items.reduce((n,e)=>n+e.playback_ms,0),study_ms:items.reduce((n,e)=>n+e.study_ms,0)};
+    const info=items.map(episodeInfoFor).find(Boolean);
+    if(info)aggregate.episode_info=info;
+    editGroup={items,aggregate};populateEditor(aggregate);
+    $('editor-title').textContent='Edit combined daily entry';
+  }
   function openEditor(e=null){
+    editGroup=null;
     // Get the newest checkpoint and pause the currently edited session.
     if(e&&record?.id===e.id){
       settle(Date.now());previousKind=null;manuallyPaused=true;releaseLease();saveRecord(true);
@@ -1082,6 +1393,9 @@
       if(!latest){set('message','This entry no longer exists. Refreshing history.');historyDirty=true;updateDashboard();return;}
       e=latest;
     }
+    populateEditor(e);
+  }
+  function populateEditor(e){
     editFingerprint=recordFingerprint(e);
     editId=e?.id||null;
     $('editor-title').textContent=e?'Edit immersion':'Add immersion';
@@ -1094,7 +1408,7 @@
     $('edit-error').textContent='';$('editor').hidden=false;$('edit-title').focus();
   }
   $('add').onclick=()=>openEditor();
-  $('cancel-edit').onclick=()=>{$('editor').hidden=true;editId=null;editFingerprint=null;historyDirty=true;updateDashboard();};
+  $('cancel-edit').onclick=()=>{$('editor').hidden=true;editId=null;editFingerprint=null;editGroup=null;historyDirty=true;updateDashboard();};
   $('entry-form').onsubmit=e=>{
     e.preventDefault();
     const title=$('edit-title').value.trim(), date=$('edit-date').value, time=$('edit-time').value;
@@ -1103,8 +1417,10 @@
     if(!title||!Number.isFinite(start.getTime())||start.getTime()>Date.now()+60000||!Number.isFinite(playback_ms)||!Number.isFinite(study_ms)||playback_ms<0||study_ms<0||playback_ms+study_ms<=0||playback_ms+study_ms>86400000){
       set('edit-error','Enter a valid date, title and positive duration (up to 24 hours).');return;
     }
-    const prior=editId?GM_getValue(PREFIX+editId,null):null;
-    if(editId&&(!prior||recordFingerprint(prior)!==editFingerprint)){
+    const prior=editGroup?editGroup.aggregate:editId?GM_getValue(PREFIX+editId,null):null;
+    const changed=editGroup?editGroup.items.some(e=>recordFingerprint(GM_getValue(PREFIX+e.id,null))!==recordFingerprint(e))
+      : editId&&(!prior||recordFingerprint(prior)!==editFingerprint);
+    if(changed){
       set('edit-error','This entry changed in another tab. Cancel and reopen it before editing.');return;
     }
     const sameStart=prior&&prior.day===date&&pad(new Date(prior.started_at).getHours())+':'+pad(new Date(prior.started_at).getMinutes())===time;
@@ -1112,13 +1428,16 @@
     const unchangedDuration=prior&&Math.abs(total(prior)-playback_ms-study_ms)<2;
     const updated={id:prior?.id||makeId(),title,source:prior?.source||'Manual',url:prior?.url||'',day:date,started_at,
       ended_at:sameStart&&unchangedDuration?prior.ended_at:new Date(new Date(started_at).getTime()+playback_ms+study_ms).toISOString(),playback_ms,study_ms};
+    if(prior?.episode_info && prior.title===title)updated.episode_info=prior.episode_info;
     GM_setValue(PREFIX+updated.id,updated);
+    if(editGroup)for(const item of editGroup.items)if(item.id!==updated.id)GM_deleteValue(PREFIX+item.id);
     if(record?.id===updated.id){record={...updated};recordCheckpoint=recordFingerprint(updated);dirty=false;lastSave=Date.now();}
-    editId=null;editFingerprint=null;$('editor').hidden=true;historyDirty=true;renderHistory(records());updateDashboard();
+    editId=null;editFingerprint=null;editGroup=null;$('editor').hidden=true;historyDirty=true;renderHistory(records());updateDashboard();
   };
   function portable(e){
     const playback_seconds=Math.round(e.playback_ms/1000*1000)/1000,study_seconds=Math.round(e.study_ms/1000*1000)/1000;
-    return {id:e.id,title:e.title,source:e.source,url:e.url,day:e.day,started_at:e.started_at,ended_at:e.ended_at,playback_seconds,study_seconds,total_seconds:Math.round((playback_seconds+study_seconds)*1000)/1000};
+    const info=episodeInfoFor(e);
+    return {id:e.id,title:e.title,source:e.source,url:e.url,day:e.day,started_at:e.started_at,ended_at:e.ended_at,playback_seconds,study_seconds,total_seconds:Math.round((playback_seconds+study_seconds)*1000)/1000,...(info?{episode_info:info}:{})};
   }
   function download(name, data, type){
     const url=URL.createObjectURL(new Blob([data],{type}));
@@ -1161,8 +1480,11 @@
         let url='';try{const u=new URL(e.url);if(u.protocol==='https:'&&/(^|\.)(youtube\.com|bettermelon\.ru)$/.test(u.hostname))url=u.href.slice(0,1000);}catch{}
         const day=typeof e.day==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(e.day)&&Number.isFinite(dayDate(e.day).getTime())?e.day:dayKey(start);
         seen.add(e.id);
-        staged.push({id:e.id,title:e.title.trim().slice(0,240),source:['YouTube','BetterMelon','Manual'].includes(e.source)?e.source:'Manual',url,day,
-          started_at:start.toISOString(),ended_at:end.toISOString(),playback_ms:Math.round(play*1000),study_ms:Math.round(study*1000)});
+        const imported={id:e.id,title:e.title.trim().slice(0,240),source:['YouTube','BetterMelon','Manual'].includes(e.source)?e.source:'Manual',url,day,
+          started_at:start.toISOString(),ended_at:end.toISOString(),playback_ms:Math.round(play*1000),study_ms:Math.round(study*1000)};
+        const info=episodeInfoFor({...imported,episode_info:e.episode_info});
+        if(info)imported.episode_info=info;
+        staged.push(imported);
       }
       for(const e of staged){GM_setValue(PREFIX+e.id,e);added++;}
       const goalNote=validGoalHours(data.goal_hours)&&Number(data.goal_hours)!==goalHours()
