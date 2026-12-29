@@ -39,7 +39,7 @@ Chrome or a compatible Chromium-based desktop browser is recommended. Other brow
 
 1. Install [Violentmonkey](https://violentmonkey.github.io/) if you do not already have it.
 2. Install Migaku and ensure it is working in your browser.
-3. Open [`immersion-tracker.user.js`](./immersion-tracker.user.js) in this repository.
+3. Open [`index.js`](./index.js) in this repository.
 4. Click **Raw** to open the userscript source directly.
 5. When Violentmonkey displays the installation confirmation, review the permissions and click **Install**.
 6. Open or refresh a supported video page, enable Migaku and begin playback.
