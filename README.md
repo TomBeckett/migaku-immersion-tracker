@@ -6,16 +6,14 @@ Immersion Tracker works alongside **Migaku**. Automatic tracking only starts whe
 
 ## Preview
 
-*Illustrative UI mockups with fictional example data, not live screenshots.*
-
-![Immersion Tracker overlay mockup showing elapsed immersion time and the dashboard button](./tracker-overlay-mockup.png)
+![Immersion Tracker screenshot showing the elapsed session timer and pause button during video playback](./tracker-overlay-screenshot.webp)
 
 <details>
 <summary>Dashboard and session history previews</summary>
 
-![Immersion Tracker dashboard mockup showing a configurable goal, progress and activity chart](./tracker-dashboard-mockup.png)
+![Immersion Tracker dashboard preview showing a configurable goal, progress and activity chart](./tracker-dashboard-mockup.png)
 
-![Session history mockup showing a 40-minute entry with 20 minutes of playback and 20 minutes of study](./tracker-history-mockup.png)
+![Session history preview showing a 40-minute entry with 20 minutes of playback and 20 minutes of study](./tracker-history-mockup.png)
 
 </details>
 
