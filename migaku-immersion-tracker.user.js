@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Immersion Tracker
 // @namespace    migaku-export
-// @version      1.3.4
+// @version      1.3.5
 // @homepageURL  https://github.com/TomBeckett/migaku-immersion-tracker
 // @supportURL   https://github.com/TomBeckett/migaku-immersion-tracker/issues
 // @updateURL    https://raw.githubusercontent.com/TomBeckett/migaku-immersion-tracker/main/migaku-immersion-tracker.user.js
@@ -45,7 +45,7 @@
 
   function start() {
   // Sessions stay in userscript storage. Optional MAL lookups send only a series title to Tenrai.
-  const VERSION = '1.3.4';
+  const VERSION = '1.3.5';
   const APP_NAME = 'Immersion Tracker';
   const DEFAULT_GOAL_HOURS = 1400;
   const MAX_GOAL_HOURS = 100000;
@@ -60,6 +60,7 @@
   const SESSION_GAP = 20 * 60 * 1000;
   const MAL_PREFIX = 'p1400.mal.v1.';
   const MAL_PROVIDER = 'tenrai';
+  const MAL_DETAILS_VERSION = 2;
   const MAL_API = 'https://api.tenrai.org/v1';
   const MAL_RATE_LIMIT_KEY = 'p1400.mal.tenrai.rate-limit-until';
   const MAL_TTL = 30 * 86400000, MAL_MISS_TTL = 86400000, MAL_RETRY_TTL = 5 * 60000;
@@ -652,9 +653,11 @@
     .group-head { display:inline-flex; align-items:center; gap:8px; width:calc(100% - 20px); }
     .group-summary { margin:6px 0 0 16px; }
     .group-overview { display:flex; gap:10px; align-items:flex-start; margin:7px 0 10px; }
-    .group-cover { width:56px; height:78px; flex:none; border-radius:6px; object-fit:cover; background:#303238; }
+    .group-cover { width:76px; height:106px; flex:none; border-radius:6px; object-fit:cover; background:#303238; }
     .group-info { min-width:0; flex:1; font-size:12px; color:#b5b7c1; line-height:1.45; overflow-wrap:anywhere; }
-    .group-info .entry-meta { margin:3px 0; }
+    .group-info .entry-meta { margin:4px 0; }
+    .mal-score { color:#f0e0b0; font-weight:700; font-variant-numeric:tabular-nums; }
+    .group-learning { color:#b5d9cb; font-size:11px; margin:5px 0; }
     .mal-link { color:#a9c9ff; text-decoration:none; }
     .mal-link:hover { text-decoration:underline; }
     .mal-retry { margin-left:6px; padding:0; border:0; background:none; color:#a9c9ff; font-size:inherit; text-decoration:underline; }
@@ -1115,9 +1118,15 @@
   }
   function cleanMalInfo(raw) {
     if(!raw || !Number.isSafeInteger(raw.id)||raw.id<1) return null;
+    const positiveInt=value=>Number.isSafeInteger(value)&&value>0?value:null;
+    const names=value=>Array.isArray(value)?[...new Set(value.map(x=>shortText(x,48)).filter(Boolean))].slice(0,5):[];
     return {
       id:raw.id, title:shortText(raw.title,240), image:malCover(raw.image),
-      score:typeof raw.score==='number'&&raw.score>0&&raw.score<=10?raw.score:null
+      score:typeof raw.score==='number'&&raw.score>0&&raw.score<=10?raw.score:null,
+      scoredBy:positiveInt(raw.scoredBy), type:shortText(raw.type,24),
+      year:Number.isSafeInteger(raw.year)&&raw.year>=1900&&raw.year<=2200?raw.year:null,
+      episodes:positiveInt(raw.episodes), status:shortText(raw.status,48), duration:shortText(raw.duration,48),
+      genres:names(raw.genres), studios:names(raw.studios)
     };
   }
   function matchMalAnime(title, results) {
@@ -1133,7 +1142,10 @@
     const hit=byId.length===1?byId[0]:tv.length===1?tv[0]:null;
     if(!hit) return null;
     return cleanMalInfo({id:hit.mal_id,title:hit.title_english||hit.title,image:hit.images?.jpg?.image_url||hit.images?.webp?.image_url,
-      score:hit.score});
+      score:hit.score,scoredBy:hit.scored_by,type:hit.type,year:hit.year??hit.aired?.prop?.from?.year,
+      episodes:hit.episodes,status:hit.status,duration:hit.duration,
+      genres:Array.isArray(hit.genres)?hit.genres.map(x=>x?.name):[],
+      studios:Array.isArray(hit.studios)?hit.studios.map(x=>x?.name):[]});
   }
   let malBusy=false, nextMalAt=0, malRefreshAt=Infinity;
   function malCacheKey(title) { return MAL_PREFIX+shortText(title,240).normalize('NFKC').toLowerCase(); }
@@ -1144,6 +1156,7 @@
     return record && Number.isFinite(record.until) && record.until>Date.now() &&
       (cleanMalInfo(record.info) || (record.provider===MAL_PROVIDER && typeof record.reason==='string')) ? record : null;
   }
+  function needsMalLookup(cache) { return !cache || (!!cache.info && cache.detailsVersion!==MAL_DETAILS_VERSION && !cache.reason); }
   function scheduleMalRefresh(at) { malRefreshAt=Math.min(malRefreshAt,at); }
   function malFailureLabel(reason) {
     if(reason==='no-match')return 'MAL: no exact title match';
@@ -1156,7 +1169,9 @@
   }
   function requestMal(title) {
     if(settings.malMetadata!==true || !dashboardOpen || document.visibilityState!=='visible' ||
-       cachedMal(title) || !malTitleKey(title) || typeof GM_xmlhttpRequest!=='function')return;
+       !malTitleKey(title) || typeof GM_xmlhttpRequest!=='function')return;
+    const cache=cachedMal(title);
+    if(!needsMalLookup(cache))return;
     if(malBusy)return; // completion schedules another render
     const blockedUntil=GM_getValue(MAL_RATE_LIMIT_KEY,0);
     if(Number.isFinite(blockedUntil))nextMalAt=Math.max(nextMalAt,blockedUntil);
@@ -1166,7 +1181,10 @@
     let completed=false;
     const finish=(info,ttl,reason='')=>{
       if(completed)return;completed=true;malBusy=false;
-      GM_setValue(key,{until:Date.now()+ttl,info,reason,provider:MAL_PROVIDER});
+      // A failed detail refresh must not erase the cover/score already obtained.
+      const previous=cleanMalInfo(cache?.info);
+      GM_setValue(key,{until:Date.now()+ttl,info:info||previous,reason,provider:MAL_PROVIDER,
+        detailsVersion:info?MAL_DETAILS_VERSION:cache?.detailsVersion||0});
       historyDirty=true;
       // Drive subsequent requests and expired failures even when history is static.
       scheduleMalRefresh(Math.max(Date.now(),nextMalAt));
@@ -1207,8 +1225,9 @@
   function retryMal(title) {
     if(settings.malMetadata!==true || !dashboardOpen || document.visibilityState!=='visible')return;
     const cache=cachedMal(title);
-    if(cache?.info || cache?.reason==='rate-limit' && Date.now()<nextMalAt)return;
-    if(cache)GM_deleteValue(malCacheKey(title));
+    if(cache?.info&&!cache.reason || cache?.reason==='rate-limit' && Date.now()<nextMalAt)return;
+    if(cache?.info)GM_setValue(malCacheKey(title),{...cache,reason:'',detailsVersion:0});
+    else if(cache)GM_deleteValue(malCacheKey(title));
     historyDirty=true;renderHistory(records());
   }
   function episodeMetrics(info, full=false) {
@@ -1221,17 +1240,33 @@
     if(full&&info.speechSpeed)parts.push('Speech speed '+info.speechSpeed);
     return parts.join(' · ');
   }
-  function groupOverview(group) {
+  function liveEpisodeDetails() {
+    if(source!=='BetterMelon'||!routeAllowed())return null;
+    const title=titleFor(), parsed=episodeTitle(title), info=readBetterMelonDetails(title);
+    return parsed&&info?{anime:parsed.anime,info,route:betterMelonRouteInfo(sourceURL())}:null;
+  }
+  function groupOverview(group,live=null) {
     if(!group.key.startsWith('anime:'))return null;
     const episodeIds=new Set(group.entries.map(({e})=>episodeTitle(e.title)?.episode || betterMelonRouteInfo(e.url)?.episode).filter(Boolean));
-    const latest=group.entries.map(({e})=>episodeInfoFor(e)).find(Boolean);
-    const fallback=group.entries.map(({e})=>episodeInfoFor(e)?.poster).find(Boolean)||'';
+    const saved=group.entries.map(({e})=>episodeInfoFor(e)).filter(Boolean);
+    // Only use live metadata if the open episode is already represented in this
+    // group and its identity matches. Display-only; never rewrite historic time.
+    const liveMatches=live && live.anime.toLowerCase()===group.label.toLowerCase() &&
+      group.entries.some(({e})=>{
+        const route=betterMelonRouteInfo(e.url);
+        return live.info.episode===(episodeTitle(e.title)?.episode||route?.episode) &&
+          (!route?.id||!live.route?.id||route.id===live.route.id);
+      });
+    const current=liveMatches?cleanEpisodeInfo({...saved.find(x=>x.episode===live.info.episode),
+      ...Object.fromEntries(Object.entries(live.info).filter(([,v])=>v))}):null;
+    const latest=[current,...saved].filter(Boolean).find(info=>episodeMetrics(info,true));
+    const fallback=current?.poster||saved.find(info=>info.poster)?.poster||'';
     const identified=group.entries.some(({e})=>episodeTitle(e.title)?.anime.toLowerCase()===group.label.toLowerCase());
     const enabled=settings.malMetadata===true && identified;
     const cache=enabled?cachedMal(group.label):null;
     const mal=enabled?cleanMalInfo(cache?.info):null;
-    if(enabled&&!cache)requestMal(group.label);
-    if(enabled&&cache&&!mal)scheduleMalRefresh(cache.until);
+    if(enabled&&needsMalLookup(cache))requestMal(group.label);
+    if(enabled&&cache?.reason)scheduleMalRefresh(cache.until);
     const row=make('div','group-overview'), copy=make('div','group-info');
     const artwork=mal?.image||fallback;
     if(artwork){
@@ -1241,22 +1276,40 @@
       img.onerror=()=>{if(mal?.image&&fallback&&img.src!==fallback){img.src=fallback;return;}img.hidden=true;};
       img.src=artwork;row.append(img);
     }
-    if(mal?.score)copy.append(make('div','', 'MAL rating '+mal.score.toFixed(1)+'/10'));
+    if(mal?.score){
+      const ratingCount=mal.scoredBy?' · '+mal.scoredBy.toLocaleString('en-GB',{notation:'compact',maximumFractionDigits:1})+' ratings':'';
+      const score=make('div','mal-score','MAL rating '+mal.score.toFixed(2)+'/10'+ratingCount);
+      if(mal.scoredBy)score.title=mal.scoredBy.toLocaleString('en-GB')+' user ratings';
+      copy.append(score);
+    }
+    if(mal){
+      const format=[mal.type,mal.year,mal.status].filter(Boolean).join(' · ');
+      const genre=mal.genres.join(' · ');
+      const production=[mal.studios.slice(0,2).join(', '),mal.duration].filter(Boolean).join(' · ');
+      if(format)copy.append(make('div','entry-meta',format));
+      if(genre)copy.append(make('div','entry-meta',genre));
+      if(production)copy.append(make('div','entry-meta',production));
+    }
     const count=episodeIds.size;
-    if(count)copy.append(make('div','entry-meta',count+' '+(count===1?'episode':'episodes')+' tracked'));
+    if(count){
+      const progress=count+' '+(count===1?'episode':'episodes')+' tracked';
+      copy.append(make('div','entry-meta',progress+(mal?.episodes?' · '+mal.episodes.toLocaleString('en-GB')+' episodes listed':'')));
+    }
     if(latest){
-      const metrics=episodeMetrics(latest);
-      if(metrics)copy.append(make('div','entry-meta','Episode '+latest.episode+' · '+metrics));
+      copy.append(make('div','group-learning','Episode '+latest.episode+' · '+episodeMetrics(latest,true)));
+    }else if(count){
+      copy.append(make('div','entry-meta','BetterMelon learning stats not recorded yet'));
     }
     if(mal){
       const link=make('a','mal-link','MyAnimeList ↗');
       link.href='https://myanimelist.net/anime/'+mal.id;link.target='_blank';link.rel='noopener noreferrer';
       link.onclick=e=>e.stopPropagation();copy.append(link);
-    }else if(enabled){
+    }
+    if(enabled&&(!mal||cache?.reason||needsMalLookup(cache))){
       const available=typeof GM_xmlhttpRequest==='function';
       const status=make('div','entry-meta',!available?'MAL: userscript request permission unavailable':
-        cache?malFailureLabel(cache.reason):Date.now()<nextMalAt&&!malBusy?'MAL: waiting to retry…':'MAL: looking up…');
-      if(cache&&available&&cache.reason!=='rate-limit'){
+        cache?.reason?malFailureLabel(cache.reason):mal?'MAL: updating details…':Date.now()<nextMalAt&&!malBusy?'MAL: waiting to retry…':'MAL: looking up…');
+      if(cache?.reason&&available&&cache.reason!=='rate-limit'){
         const retry=make('button','mal-retry','Retry');
         retry.type='button';
         retry.onclick=e=>{e.preventDefault();e.stopPropagation();retryMal(group.label);};
@@ -1375,14 +1428,14 @@
       $('more').textContent='Show more entries';
       return;
     }
-    const groups=animeGroups(entries);
+    const groups=animeGroups(entries), live=liveEpisodeDetails();
     for(const [i,group] of groups.slice(0,historyLimit).entries()){
       const details=make('details','anime-group'), summary=make('summary',''), head=make('span','group-head');
       const play=group.entries.reduce((n,{e})=>n+e.playback_ms,0), study=group.entries.reduce((n,{e})=>n+e.study_ms,0);
       head.append(make('span','entry-title',group.label),make('span','entry-time',duration(play+study)));
       const meta=make('div','group-summary');
       meta.append(make('div','entry-meta',group.entries.length+' '+(group.entries.length===1?'session':'sessions')));
-      const overview=groupOverview(group);if(overview)meta.append(overview);
+      const overview=groupOverview(group,live);if(overview)meta.append(overview);
       const mix=make('div','mix'), p=make('div','play'), q=make('div','study');
       p.style.width=100*play/(play+study||1)+'%';q.style.width=100*study/(play+study||1)+'%';mix.append(p,q);
       const parts=make('div','entry-parts');

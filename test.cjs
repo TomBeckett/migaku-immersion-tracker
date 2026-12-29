@@ -806,6 +806,102 @@ describe('Episode learning metadata and MyAnimeList artwork', () => {
     assert.equal(japanese.image,hit.images.jpg.image_url);
   });
 
+  test('renders MAL format, release year, genres, studio, runtime and episode totals', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([session('a'),session('b')])});
+    const requests=[];h.setMalRequest(o=>requests.push(o));
+    const detailed={...hit,score:8.27,scored_by:12000,year:2020,status:'Finished Airing',
+      episodes:12,duration:'24 min. per ep.',genres:[{name:'Comedy'},{name:'Slice of Life'}],
+      studios:[{name:'Example Studio'}]};
+
+    // Act
+    h.api.openDashboard();
+    requests[0].onload({status:200,response:{data:[detailed]}});
+    h.api.renderHistory(h.api.records());
+    const info=h.field('history').children[0].children[0].children[1].children[1].children[1];
+    const lines=info.children.map(x=>x.textContent);
+
+    // Assert
+    assert.ok(lines.some(line=>/^MAL rating 8\.27\/10 · 12k ratings$/i.test(line)));
+    assert.ok(lines.includes('TV · 2020 · Finished Airing'));
+    assert.ok(lines.includes('Comedy · Slice of Life'));
+    assert.ok(lines.includes('Example Studio · 24 min. per ep.'));
+    assert.ok(lines.includes('1 episode tracked · 12 episodes listed'));
+    assert.equal(h.api.cachedMal('Example Anime').detailsVersion,2);
+  });
+
+  test('upgrades cached cover and score and does not repeatedly request incomplete metadata', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([session('a')])});
+    h.storage.set('p1400.mal.v1.example anime',{until:h.now()+86400000,info:{id:10,title:hit.title,
+      image:hit.images.jpg.image_url,score:8.2},provider:'tenrai',reason:''});
+    const requests=[];h.setMalRequest(o=>requests.push(o));
+
+    // Act
+    h.api.openDashboard();
+    const oldOverview=h.field('history').children[0].children[0].children[1].children[1];
+    requests[0].onload({status:200,response:{data:[hit]}});
+    h.advance(5000);
+
+    // Assert
+    assert.equal(oldOverview.children[0].src,hit.images.jpg.image_url);
+    assert.equal(requests.length,1);
+    assert.equal(h.api.cachedMal('Example Anime').detailsVersion,2);
+    assert.equal(h.api.cachedMal('Example Anime').info.episodes,null);
+  });
+
+  test('keeps cached artwork and rating if the richer metadata refresh fails', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([session('a')])});
+    h.storage.set('p1400.mal.v1.example anime',{until:h.now()+86400000,info:{id:10,title:hit.title,
+      image:hit.images.jpg.image_url,score:8.2},provider:'tenrai',reason:''});
+    const requests=[];h.setMalRequest(o=>requests.push(o));
+
+    // Act
+    h.api.openDashboard();
+    requests[0].ontimeout();
+    h.advance(2500);
+    const overview=h.field('history').children[0].children[0].children[1].children[1];
+
+    // Assert
+    assert.equal(requests.length,1);
+    assert.equal(overview.children[0].src,hit.images.jpg.image_url);
+    assert.match(overview.children[1].children[0].textContent,/MAL rating 8.20/);
+    assert.equal(h.api.cachedMal('Example Anime').reason,'timeout');
+  });
+
+  test('shows learning details from the open matching episode even for an old session', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([session('a')],{malMetadata:false})});
+    attachEpisodeCard(h);
+    const before=JSON.stringify(h.api.records());
+
+    // Act
+    h.api.openDashboard();
+    const overview=h.field('history').children[0].children[0].children[1].children[1];
+    const info=overview.children[1].children.map(x=>x.textContent);
+
+    // Assert
+    assert.ok(info.some(x=>x.includes('Difficulty: Easy')&&x.includes('1,522 words')&&x.includes('588 unique')&&x.includes('13min speech')));
+    assert.equal(JSON.stringify(h.api.records()),before);
+  });
+
+  test('does not display live learning details for another series', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([session('a',{title:'Other Anime - Episode 1',
+      url:'https://bettermelon.ru/watch/456/1'})],{malMetadata:false})});
+    attachEpisodeCard(h);
+
+    // Act
+    h.api.openDashboard();
+    const overview=h.field('history').children[0].children[0].children[1].children[1];
+    const info=overview.children[0].children.map(x=>x.textContent);
+
+    // Assert
+    assert.ok(info.includes('BetterMelon learning stats not recorded yet'));
+    assert.ok(info.every(x=>!x.includes('Difficulty: Easy')));
+  });
+
   test('rejects arbitrary imported image URLs', () => {
     // Arrange
     const {api}=createHarness();

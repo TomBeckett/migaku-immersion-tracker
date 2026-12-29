@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.5 — 2026-12-29
+
+- Expand the anime header with larger artwork, two-decimal MAL score, vote count, year, format, airing status, genres, studios, duration and catalogue episode totals when available.
+- Show available BetterMelon difficulty, word counts and speech statistics for the relevant episode, including live data from a revisited tracked episode without rewriting old sessions.
+- Refresh older cover/score-only cache records automatically and retain their metadata on refresh failures.
+
 ## 1.3.4 — 2026-12-29
 
 - Replace the discontinued Jikan public API with the compatible Tenrai public API for MAL cover art and ratings.
