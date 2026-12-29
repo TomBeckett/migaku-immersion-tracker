@@ -6,7 +6,7 @@ Immersion Tracker works alongside **Migaku**. Automatic tracking only starts whe
 
 ## Preview
 
-![Immersion Tracker screenshot showing the elapsed session timer and pause button during video playback](./images/tracker-overlay-screenshot.webp)
+![Immersion Tracker screenshot showing the dashboard button, elapsed session timer and independent pause or resume control](./images/tracker-overlay-screenshot.webp)
 
 <details>
 <summary>Dashboard and session history previews</summary>
