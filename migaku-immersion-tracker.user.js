@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Immersion Tracker
 // @namespace    migaku-export
-// @version      1.3.0
+// @version      1.3.1
 // @homepageURL  https://github.com/TomBeckett/migaku-immersion-tracker
 // @supportURL   https://github.com/TomBeckett/migaku-immersion-tracker/issues
 // @updateURL    https://raw.githubusercontent.com/TomBeckett/migaku-immersion-tracker/main/migaku-immersion-tracker.user.js
@@ -43,7 +43,7 @@
 
   function start() {
   // All data stays in Violentmonkey storage; no network requests or external dependencies.
-  const VERSION = '1.3.0';
+  const VERSION = '1.3.1';
   const APP_NAME = 'Immersion Tracker';
   const DEFAULT_GOAL_HOURS = 1400;
   const MAX_GOAL_HOURS = 100000;
@@ -108,11 +108,30 @@
     if (source === 'YouTube') {
       const title = document.querySelector('ytd-watch-metadata h1 yt-formatted-string, ytd-watch-metadata h1, #title h1, h1.ytd-watch-metadata, yt-formatted-string.ytd-video-primary-info-renderer')?.textContent?.trim();
       if (title) return title.slice(0, 240);
+    } else if (source === 'BetterMelon' && routeAllowed()) {
+      // BetterMelon uses a generic document title. Its episode card contains
+      // the series name and numbered episode even with the player controls hidden.
+      for (const card of document.querySelectorAll('[data-slot="card-header"] [data-slot="card-title"]')) {
+        const seriesNode = card.querySelector('p[title]');
+        const series = (seriesNode?.getAttribute('title') || seriesNode?.textContent || '').trim();
+        const heading = Array.from(card.childNodes)
+          .filter(node => node.nodeType === 3).map(node => node.textContent).join(' ').trim();
+        const episode = heading.match(/^(?:Episode\s+)?(\d+(?:\.\d+)?)\s*(?:[.:–—-]|$)/i)?.[1];
+        if (series && !isGenericTitle(series) && episode) {
+          return (series + ' - Episode ' + episode).slice(0, 240);
+        }
+      }
+      // The player also exposes the full series/episode label in its timeline
+      // tooltip. Ignore ordinary chapter names and the site's generic title.
+      for (const node of document.querySelectorAll('[data-media-player] .vds-slider-chapter-title')) {
+        const label = node.textContent.trim();
+        if (/\S\s+[-–—]\s+Episode\s+\d+(?:\.\d+)?\b/i.test(label)) return label.slice(0, 240);
+      }
     }
     const title = document.title.trim().replace(/\s*[-|–—]\s*(YouTube|BetterMelon)\s*$/i, '');
     if (source === 'BetterMelon' && isGenericTitle(title)) {
       const candidate = document.querySelector('h1, [itemprop="name"]')?.textContent?.trim();
-      if (candidate) return candidate.slice(0,240);
+      if (candidate && !isGenericTitle(candidate)) return candidate.slice(0,240);
     }
     return (title || source + ' video').slice(0, 240);
   }
@@ -535,6 +554,13 @@
     .bar { width:65%; max-width:35px; min-height:2px; border-radius:4px 4px 2px 2px; background:#426f5e; }
     .bar.today { background:#70d8a5; }
     .day { display:flex; align-items:center; justify-content:space-between; margin:18px 0 7px; color:#b5b7c1; font-size:12px; font-weight:650; }
+    .anime-group { border:1px solid #303238; border-radius:11px; margin:10px 0; background:#1a1b20; }
+    .anime-group > summary { padding:12px; color:#e9eaf0; }
+    .anime-group > summary:focus-visible { outline:2px solid #70d8a5; outline-offset:2px; border-radius:10px; }
+    .group-head { display:inline-flex; align-items:center; gap:8px; width:calc(100% - 20px); }
+    .group-summary { margin:6px 0 0 16px; }
+    .group-body { padding:0 10px 4px; }
+    .group-body .entry { background:#202126; }
     .entry { border:1px solid #303238; border-radius:11px; padding:12px; margin-bottom:8px; background:#1a1b20; }
     .entry-title { min-width:0; flex:1; overflow-wrap:anywhere; font-weight:650; line-height:1.35; }
     .entry-time { font-size:17px; font-weight:700; white-space:nowrap; font-variant-numeric:tabular-nums; }
@@ -624,6 +650,7 @@
             <div class="msg" id="edit-error" role="status"></div>
           </form>
         </div>
+        <div class="row between" style="margin:10px 0"><label class="muted" for="history-mode">Group sessions</label><select id="history-mode"><option value="anime">By anime / source</option><option value="date">By date</option></select></div>
         <div id="history"></div><button class="btn" id="more" hidden>Show more</button>
       </div>
       <div class="section"><details><summary>Settings</summary>
@@ -647,6 +674,8 @@
   let position = GM_getValue(POSITION, null);
   let drag = null, releaseGuard = null, lastContextAt = -Infinity;
   let editId = null, editFingerprint = null, historyLimit = 30, lastHistorySignature = '', lastFocus = null;
+  let historyMode = 'anime';
+  const expandedGroups = new Map(), groupLimits = new Map();
   function mountHost() {
     // Browsers only render descendants of the fullscreen element while fullscreen.
     const fullscreen = document.fullscreenElement;
@@ -914,46 +943,132 @@
       c.append(make('span','',d.n>0?(d.n/3600000).toFixed(1)+'h':'—'),area,make('span','',dayDate(d.key).toLocaleDateString('en-GB',{weekday:'short'})));area.append(bar);chart.append(c);
     }
     // Avoid replacing a focused history button while the user is interacting.
-    const signature=entries.map(e=>e.id+':'+Math.floor(total(e)/1000)+':'+e.title+':'+e.day+':'+e.playback_ms).join('|')+'#'+historyLimit;
+    const signature=entries.map(e=>e.id+':'+Math.floor(total(e)/1000)+':'+e.title+':'+e.day+':'+e.playback_ms).join('|')+'#'+historyMode+'#'+historyLimit;
     if(($('editor').hidden && !($('history').contains(shadow.activeElement))) && (historyDirty||signature!==lastHistorySignature) && (historyDirty||now-(updateDashboard.lastHistoryAt||0)>=5000)){
       renderHistory(entries);historyDirty=false;lastHistorySignature=signature;updateDashboard.lastHistoryAt=now;
     }
   }
+  function episodeTitle(title) {
+    const match = String(title || '').trim().match(/^(.+?)\s+[-–—]\s+Episode\s+(\d+(?:\.\d+)?)\s*$/i);
+    return match ? { anime: match[1].trim(), episode: match[2] } : null;
+  }
+  function betterMelonRouteInfo(url) {
+    try {
+      const u = new URL(url);
+      if (!/(^|\.)bettermelon\.ru$/i.test(u.hostname)) return null;
+      const match = u.pathname.match(/^\/watch\/([^/]+)(?:\/([^/]+))?\/?$/i);
+      if (!match) return null;
+      return { id: match[1], episode: /^\d+(?:\.\d+)?$/.test(match[2] || '') ? match[2] : '' };
+    } catch { return null; }
+  }
+  function animeGroups(entries) {
+    // A series ID links legacy generic titles to a positively identified anime
+    // watched later. This is display-only; saved entries and exports are untouched.
+    const known = new Map(), conflicts = new Set();
+    for (const e of entries) {
+      if (e.source !== 'BetterMelon') continue;
+      const parsed = episodeTitle(e.title), route = betterMelonRouteInfo(e.url);
+      if (!parsed || !route) continue;
+      if (known.has(route.id) && known.get(route.id).toLowerCase() !== parsed.anime.toLowerCase()) conflicts.add(route.id);
+      else known.set(route.id, parsed.anime);
+    }
+    const groups = new Map();
+    for (const e of entries) {
+      let label = e.source || 'Other', key = 'source:' + label, displayTitle = e.title;
+      if (e.source === 'BetterMelon') {
+        const parsed = episodeTitle(e.title), route = betterMelonRouteInfo(e.url);
+        const inferred = route && !conflicts.has(route.id) && known.get(route.id);
+        const anime = parsed?.anime || inferred || (!isGenericTitle(e.title) ? e.title : '');
+        label = anime || ('Unidentified anime' + (route?.id ? ' (' + route.id + ')' : ''));
+        key = anime ? 'anime:' + anime.trim().toLowerCase() : 'unknown:' + (route?.id || '');
+        const episode = parsed?.episode || route?.episode;
+        if (episode && (parsed || isGenericTitle(e.title))) displayTitle = 'Episode ' + episode;
+      }
+      if (!groups.has(key)) groups.set(key, { key, label, entries: [] });
+      groups.get(key).entries.push({ e, displayTitle });
+    }
+    return [...groups.values()];
+  }
+  function renderEntry(e, displayTitle=e.title, showDate=false) {
+    const entry=make('article','entry');
+    const head=make('div','entry-head');
+    head.append(make('div','entry-title',displayTitle),make('span','entry-time',duration(total(e))));
+    const time=x=>new Date(x).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
+    const meta=make('div','entry-meta',e.source+' · '+(showDate?dayDate(e.day).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'})+' · ':'')+time(e.started_at)+'–'+time(e.ended_at)+(record?.id===e.id?' · Current session':''));
+    if(e.url)meta.title=e.url;
+    const mix=make('div','mix'), play=make('div','play'), study=make('div','study');
+    play.style.width=total(e)?100*e.playback_ms/total(e)+'%':'0%';
+    study.style.width=total(e)?100*e.study_ms/total(e)+'%':'0%';mix.append(play,study);
+    const parts=make('div','entry-parts');
+    parts.append(make('span','green',duration(e.playback_ms)+' playback'),make('span','amber',duration(e.study_ms)+' study'),make('span','spacer'));
+    const edit=make('button','btn subtle','Edit'), del=make('button','btn subtle danger','Delete');
+    edit.type=del.type='button';
+    edit.onclick=()=>openEditor(e);
+    del.onclick=()=>{
+      if(!confirm('Delete this immersion entry? This removes its time from your countdown.'))return;
+      if(record?.id===e.id){manuallyPaused=true;finishSession();}
+      GM_deleteValue(PREFIX+e.id);historyDirty=true;renderHistory(records());updateDashboard();
+    };
+    parts.append(edit,del);entry.append(head,meta,mix,parts);return entry;
+
+  }
   function renderHistory(entries) {
     const list=$('history');list.replaceChildren();
-    const show=entries.slice(0,historyLimit);
-    if(!show.length)list.append(make('div','empty','No sessions yet. Start watching to record your first entry.'));
-    let lastDay=null;
-    for(const e of show){
-      if(e.day!==lastDay){
-        const row=make('div','day');
-        row.append(make('span','',e.day===dayKey()?'Today, '+dayDate(e.day).toLocaleDateString('en-GB',{day:'numeric',month:'long'}):dayDate(e.day).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric'})),
-          make('span','green',duration(sum(entries.filter(x=>x.day===e.day)))));
-        list.append(row);lastDay=e.day;
+    if(!entries.length)list.append(make('div','empty','No sessions yet. Start watching to record your first entry.'));
+    if(historyMode==='date'){
+      let lastDay=null;
+      for(const e of entries.slice(0,historyLimit)){
+        if(e.day!==lastDay){
+          const row=make('div','day');
+          row.append(make('span','',e.day===dayKey()?'Today, '+dayDate(e.day).toLocaleDateString('en-GB',{day:'numeric',month:'long'}):dayDate(e.day).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric'})),
+            make('span','green',duration(sum(entries.filter(x=>x.day===e.day)))));
+          list.append(row);lastDay=e.day;
+        }
+        list.append(renderEntry(e));
       }
-      const entry=make('article','entry');
-      const head=make('div','entry-head');
-      head.append(make('div','entry-title',e.title),make('span','entry-time',duration(total(e))));
-      const time=x=>new Date(x).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
-      const meta=make('div','entry-meta',e.source+' · '+time(e.started_at)+'–'+time(e.ended_at)+(record?.id===e.id?' · Current session':''));
-      if(e.url)meta.title=e.url;
-      const mix=make('div','mix'), play=make('div','play'), study=make('div','study');
-      play.style.width=total(e)?100*e.playback_ms/total(e)+'%':'0%';
-      study.style.width=total(e)?100*e.study_ms/total(e)+'%':'0%';mix.append(play,study);
-      const parts=make('div','entry-parts');
-      parts.append(make('span','green',duration(e.playback_ms)+' playback'),make('span','amber',duration(e.study_ms)+' study'),make('span','spacer'));
-      const edit=make('button','btn subtle','Edit'), del=make('button','btn subtle danger','Delete');
-      edit.type=del.type='button';
-      edit.onclick=()=>openEditor(e);
-      del.onclick=()=>{
-        if(!confirm('Delete this immersion entry? This removes its time from your countdown.'))return;
-        if(record?.id===e.id){manuallyPaused=true;finishSession();}
-        GM_deleteValue(PREFIX+e.id);historyDirty=true;renderHistory(records());updateDashboard();
-      };
-      parts.append(edit,del);entry.append(head,meta,mix,parts);list.append(entry);
+      $('more').hidden=entries.length<=historyLimit;
+      $('more').textContent='Show more sessions';
+      return;
     }
-    $('more').hidden=entries.length<=historyLimit;
+    const groups=animeGroups(entries);
+    for(const [i,group] of groups.slice(0,historyLimit).entries()){
+      const details=make('details','anime-group'), summary=make('summary',''), head=make('span','group-head');
+      const play=group.entries.reduce((n,{e})=>n+e.playback_ms,0), study=group.entries.reduce((n,{e})=>n+e.study_ms,0);
+      head.append(make('span','entry-title',group.label),make('span','entry-time',duration(play+study)));
+      const meta=make('div','group-summary');
+      meta.append(make('div','entry-meta',group.entries.length+' '+(group.entries.length===1?'session':'sessions')));
+      const mix=make('div','mix'), p=make('div','play'), q=make('div','study');
+      p.style.width=100*play/(play+study||1)+'%';q.style.width=100*study/(play+study||1)+'%';mix.append(p,q);
+      const parts=make('div','entry-parts');
+      parts.append(make('span','green',duration(play)+' playback'),make('span','amber',duration(study)+' study'));
+      meta.append(mix,parts);summary.append(head,meta);
+      const body=make('div','group-body');
+      let populated=false;
+      function populate(){
+        body.replaceChildren();
+        const limit=groupLimits.get(group.key)||30;
+        for(const {e,displayTitle} of group.entries.slice(0,limit)) body.append(renderEntry(e,displayTitle,true));
+        if(group.entries.length>limit){
+          const older=make('button','btn','Show more sessions');older.type='button';
+          older.onclick=()=>{groupLimits.set(group.key,limit+30);populate();};
+          body.append(older);
+        }
+        populated=true;
+      }
+      if(!expandedGroups.has(group.key))expandedGroups.set(group.key,i===0);
+      details.open=expandedGroups.get(group.key);
+      if(details.open)populate();
+      details.ontoggle=()=>{
+        if(!details.isConnected)return;
+        expandedGroups.set(group.key,details.open);
+        if(details.open&&!populated)populate();
+      };
+      details.append(summary,body);list.append(details);
+    }
+    $('more').hidden=groups.length<=historyLimit;
+    $('more').textContent='Show more groups';
   }
+  $('history-mode').onchange=()=>{historyMode=$('history-mode').value;historyLimit=30;renderHistory(records());historyDirty=true;};
   $('more').onclick=()=>{historyLimit+=30;renderHistory(records());historyDirty=true;};
   function openEditor(e=null){
     // Get the newest checkpoint and pause the currently edited session.
@@ -1079,3 +1194,4 @@
     start();
   }
 })();
+

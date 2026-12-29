@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.1 — 2026-12-29
+
+- Detect BetterMelon anime names and episode numbers from the episode card or player timeline instead of the generic browser tab title.
+- Group session history by anime, showing cumulative playback and study time and expandable individual episode sessions; retain the date view as an option.
+- Match legacy unnamed sessions to positively identified series IDs in the history display without modifying saved records or backup formats.
+- Add synthetic regression tests for title detection, grouping and expansion.
+
 ## 1.3.0 — 2026-12-29
 
 - Renamed the installable file to `migaku-immersion-tracker.user.js` and added explicit installation, update and support URLs.

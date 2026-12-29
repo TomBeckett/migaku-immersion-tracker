@@ -24,7 +24,7 @@ Immersion Tracker works alongside **Migaku**. Automatic tracking only starts whe
 - **Minimal video overlay** — an elapsed session timer with independent pause/resume, drag-to-reposition and a dedicated dashboard button (right-click also works).
 - **Configurable goal** — set a lifetime immersion target in hours (default: 1,400). Change the goal without resetting your history.
 - **Progress dashboard** — remaining time, completion percentage, daily and weekly totals, lifetime playback and study time, next milestone, seven-day activity chart and estimated completion date.
-- **Session history** — automatically capture the video title, source, session timestamps and recorded duration. Add, edit or delete entries manually when needed.
+- **Session history** — automatically capture the video title, source, session timestamps and recorded duration. BetterMelon sessions are grouped by anime by default, with cumulative playback and study totals and expandable episode sessions. Switch to the date view, or add, edit and delete entries manually.
 - **Idle and background protection** — stop counting during inactive study pauses, hidden tabs, recognised YouTube advertisements and detected buffering. Best-effort coordination reduces double counting across tabs. Tracking pauses if another tab edits or deletes the current saved session.
 - **Import and export** — export JSON backups or CSV for spreadsheet analysis; restore or merge JSON backups without duplicating existing session IDs.
 - **Local storage** — no Immersion Tracker account, backend or telemetry. No build step or external JavaScript dependencies.
@@ -37,6 +37,8 @@ Immersion Tracker works alongside **Migaku**. Automatic tracking only starts whe
 | BetterMelon | Automatic when Migaku is active and the video player can be detected |
 
 Migaku must already work on the relevant page. Immersion Tracker does not activate Migaku, provide subtitles, or determine the language being watched.
+
+BetterMelon titles are read from the episode card and player timeline when available. Previously recorded generic titles can be grouped with a subsequently identified anime when the saved BetterMelon series ID matches; this affects the history display only, not the stored entries or exports. If no match can be established, the entries are shown as unidentified anime.
 
 ## Requirements
 
@@ -152,7 +154,7 @@ node --check migaku-immersion-tracker.user.js
 node test.cjs
 ```
 
-The tests exercise playback/study timing, Migaku gating, hidden tabs, buffering, navigation, persistence, counter input isolation, the configurable goal, midnight rollover and multi-tab conflicts using simulated DOM and storage. These are not live compatibility tests.
+The tests exercise playback/study timing, Migaku gating, hidden tabs, buffering, navigation, persistence, counter input isolation, the configurable goal, midnight rollover, multi-tab conflicts, BetterMelon episode title extraction and anime history grouping using simulated DOM and storage. These are not live compatibility tests.
 
 Before relying on a new version, test it on a supported video with Migaku enabled, independently pause/resume the counter, switch tabs, reload, enter/exit fullscreen, and check that your saved totals and backups are correct.
 

@@ -1,5 +1,5 @@
 const vm=require('node:vm'), assert=require('node:assert/strict'), fs=require('node:fs');
-const code=fs.readFileSync(require('node:path').join(__dirname,'migaku-immersion-tracker.user.js'),'utf8').replace('  function download(name, data, type){','  function download(name, data, type){globalThis.testDownload={name,data,type};return;').replace('  setInterval(tick,500);','  globalThis.testApi={tick,toggleTracking,records,saveRecord,openDashboard,finishSession,releaseLease,clock,duration,portable,updateDashboard,goalHours,getField:$,getDownload:()=>globalThis.testDownload,get state(){return {previousKind,stateLabel,record,migakuStatus,manuallyPaused,armed,lastFinishedMs,playerScan,dashboardOpen}},diagnosticText,get counter(){return counter},get dashboardButton(){return dashboardButton},openEditor,get settings(){return settings}};');
+const code=fs.readFileSync(require('node:path').join(__dirname,'migaku-immersion-tracker.user.js'),'utf8').replace('  function download(name, data, type){','  function download(name, data, type){globalThis.testDownload={name,data,type};return;').replace('  setInterval(tick,500);','  globalThis.testApi={titleFor,animeGroups,renderHistory,tick,toggleTracking,records,saveRecord,openDashboard,finishSession,releaseLease,clock,duration,portable,updateDashboard,goalHours,getField:$,getDownload:()=>globalThis.testDownload,get state(){return {previousKind,stateLabel,record,migakuStatus,manuallyPaused,armed,lastFinishedMs,playerScan,dashboardOpen}},diagnosticText,get counter(){return counter},get dashboardButton(){return dashboardButton},openEditor,get settings(){return settings}};');
 function fixture(url='https://bettermelon.ru/watch/4',storage=new Map(),initialMigaku='active', initialTime='2026-12-29T09:00:00Z'){
  const windowListeners=new Map();
  let now=Date.parse(initialTime), ad=false, migakuMode=initialMigaku, playerMode='top';
@@ -272,3 +272,64 @@ assert.equal(dates.length,2);
 assert.ok(dates.includes('2026-12-29')&&dates.includes('2026-12-30'));
 assert.equal(midnight.api.records().reduce((s,r)=>s+r.playback_ms+r.study_ms,0),5000);
 console.log('PASS: midnight creates separate dates with preserved elapsed time');
+
+ 
+// BetterMelon metadata and grouped session history, using synthetic page nodes.
+{
+  const f = fixture('https://bettermelon.ru/watch/123/1');
+  const { api, document, storage } = f;
+  document.title = 'bettermelon';
+  const base = document.querySelectorAll;
+  let card = true, tooltip = true, tooltipTitle = 'Example Anime - Episode 1';
+  document.querySelectorAll = q => {
+    if (q === '[data-slot="card-header"] [data-slot="card-title"]') return card ? [{
+      querySelector: () => ({ getAttribute: () => 'Example Anime' }),
+      childNodes: [{ nodeType: 3, textContent: '1. Pilot' }, { nodeType: 1, textContent: 'Example Anime' }]
+    }] : [];
+    if (q === '[data-media-player] .vds-slider-chapter-title') return tooltip ? [{ textContent: tooltipTitle }] : [];
+    return base(q);
+  };
+  assert.equal(api.titleFor(), 'Example Anime - Episode 1');
+  tooltip = false;
+  assert.equal(api.titleFor(), 'Example Anime - Episode 1');
+  card = false; tooltip = true;
+  assert.equal(api.titleFor(), 'Example Anime - Episode 1');
+  tooltipTitle = 'Pilot';
+  assert.equal(api.titleFor(), 'bettermelon');
+  const entry = (id, title, source, url, ms) => ({
+    id, title, source, url, day: '2026-12-29', started_at: '2026-12-29T18:00:00Z',
+    ended_at: '2026-12-29T18:05:00Z', playback_ms: ms, study_ms: 0
+  });
+  const entries = [
+    entry('anime-a', 'Example Anime - Episode 1', 'BetterMelon', 'https://bettermelon.ru/watch/123/1', 60000),
+    entry('anime-b', 'Example Anime - Episode 2', 'BetterMelon', 'https://bettermelon.ru/watch/123/2', 90000),
+    entry('anime-c', 'bettermelon', 'BetterMelon', 'https://bettermelon.ru/watch/123/3', 30000),
+    entry('anime-d', 'Other Anime - Episode 1', 'BetterMelon', 'https://bettermelon.ru/watch/456/1', 120000),
+    entry('anime-e', 'bettermelon', 'BetterMelon', 'https://bettermelon.ru/watch/789/1', 20000),
+    entry('anime-f', 'Japanese vlog', 'YouTube', 'https://www.youtube.com/watch?v=test', 60000)
+  ];
+  const normalize = x => JSON.parse(JSON.stringify(x));
+  const groups = api.animeGroups(entries);
+  assert.deepEqual(normalize(groups.map(x => x.label)), ['Example Anime', 'Other Anime', 'Unidentified anime (789)', 'YouTube']);
+  assert.deepEqual(normalize(groups[0].entries.map(x => x.displayTitle)), ['Episode 1', 'Episode 2', 'Episode 3']);
+  for (const e of entries) storage.set('p1400.entry.' + e.id, e);
+  api.renderHistory(entries);
+  const history = api.getField('history');
+  assert.equal(history.children.length, 4);
+  const group = history.children[0], header = group.children[0], body = group.children[1];
+  assert.equal(header.children[0].children[0].textContent, 'Example Anime');
+  assert.equal(header.children[0].children[1].textContent, '3m 00s');
+  assert.equal(body.children.length, 3);
+  assert.equal(group.open, true);
+  assert.equal(history.children[1].open, false);
+  history.children[1].open = true; history.children[1].ontoggle();
+  assert.equal(history.children[1].children[1].children.length, 1);
+  api.renderHistory(entries);
+  assert.equal(history.children[1].open, true);
+  api.getField('history-mode').value = 'date';
+  api.getField('history-mode').onchange();
+  assert.equal(history.children.filter(x => x.className === 'entry').length, 6);
+  assert.equal(entries[2].title, 'bettermelon');
+  assert.equal(storage.get('p1400.entry.anime-c').title, 'bettermelon');
+  console.log('PASS: BetterMelon title fallbacks, anime grouping, legacy matching, totals, expansion, date view and unchanged stored entries');
+}
