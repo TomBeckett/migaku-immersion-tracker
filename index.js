@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Immersion Tracker
-// @namespace    project1400.local
+// @namespace    migaku-export
 // @version      1.2.0
 // @description  Automatic immersion tracking, session history and configurable hour goals for video pages with active Migaku controls.
 // @match        https://bettermelon.ru/*
