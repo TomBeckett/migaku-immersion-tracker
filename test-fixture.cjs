@@ -23,7 +23,7 @@ function instrumentScript() {
     .replace(downloadMarker, downloadMarker + 'globalThis.testDownload={name,data,type};return;')
     .replace(tickMarker, `globalThis.testApi = {
       tick, toggleTracking, records, saveRecord, openDashboard, finishSession,
-      releaseLease, clock, duration, portable, updateDashboard, goalHours,
+      releaseLease, clock, duration, portable, updateDashboard, goalHours, dailyTargetMinutes,
       titleFor, historyGroups, readYouTubeChannel, youtubeChannelFor, cleanYouTubeChannel, renderHistory, mergeDailySessions, readBetterMelonDetails, episodeInfoFor,
       matchMalAnime, cleanMalInfo, requestMal, cachedMal, openEditor,
       getField: $, getDownload: () => globalThis.testDownload,

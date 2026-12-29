@@ -1328,3 +1328,247 @@ describe('Episode learning metadata and MyAnimeList artwork', () => {
     assert.equal(requests.length,2);
   });
 });
+
+describe('Daily target and consistency', () => {
+  function saveDaily(h,value){
+    h.field('daily-minutes').value=value;
+    h.field('save-daily').onclick();
+  }
+
+  test('defaults to 60 minutes and counts playback plus study for today only', () => {
+    // Arrange
+    const entries=[session('today',{playbackMs:1200000,studyMs:1200000}),
+      session('yesterday',{day:'2026-12-28',playbackMs:3600000})];
+    const h=createHarness({storage:sessionStore(entries)});
+
+    // Act
+    h.api.openDashboard();
+
+    // Assert
+    assert.equal(h.api.dailyTargetMinutes(),60);
+    assert.equal(h.field('today').textContent,'40m 00s');
+    assert.equal(h.field('daily-target-display').textContent,' / 1h 00m');
+    assert.equal(h.field('daily-status').textContent,'20m 00s left today');
+    assert.equal(h.field('today-playback').textContent,'20m 00s playback');
+    assert.equal(h.field('today-study').textContent,'20m 00s study');
+    assert.equal(h.field('daily-track').getAttribute('aria-valuenow'),67);
+    assert.equal(h.api.records().length,2);
+  });
+
+  test('persists a changed daily target independently of the lifetime goal and sessions', () => {
+    // Arrange
+    const entries=[session('previous')];
+    const h=createHarness({storage:sessionStore(entries,{goalHours:500})});
+    h.api.openDashboard();
+
+    // Act
+    saveDaily(h,'90');
+    h.field('json').onclick();
+    const backup=JSON.parse(h.api.getDownload().data);
+    const reloaded=createHarness({storage:h.storage});
+
+    // Assert
+    assert.equal(h.storage.get(SETTINGS_KEY).dailyTargetMinutes,90);
+    assert.equal(reloaded.api.dailyTargetMinutes(),90);
+    assert.equal(reloaded.api.goalHours(),500);
+    assert.equal(backup.daily_target_minutes,90);
+    assert.deepEqual(plain(h.api.records()),entries);
+  });
+
+  test('keeps current targets when importing a backup with different settings', async () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([],{goalHours:500,dailyTargetMinutes:45})});
+    h.api.openDashboard();
+    const data=JSON.stringify({schema_version:1,goal_hours:1400,daily_target_minutes:90,entries:[]});
+    h.field('import-file').files=[{size:data.length,text:async()=>data}];
+
+    // Act
+    await h.field('import-file').onchange();
+
+    // Assert
+    assert.equal(h.api.goalHours(),500);
+    assert.equal(h.api.dailyTargetMinutes(),45);
+    assert.match(h.field('message').textContent,/Backup daily target: 90 min \(current target retained\)/);
+  });
+
+  test('disables daily targets without hiding recorded time or active days', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([session('today')])});
+    h.api.openDashboard();
+
+    // Act
+    saveDaily(h,'0');
+
+    // Assert
+    assert.equal(h.api.dailyTargetMinutes(),0);
+    assert.equal(h.field('daily-track').hidden,true);
+    assert.equal(h.field('chart-target-key').hidden,true);
+    assert.equal(h.field('daily-status').textContent,'Daily target off');
+    assert.equal(h.field('today').textContent,'1m 00s');
+    assert.equal(h.field('weekly-consistency').textContent,'1/7 active days');
+    assert.equal(h.field('chart').children[6].children[1].children.length,1);
+  });
+
+  for(const invalid of ['','-1','1.5','1441','abc']){
+    test('rejects an invalid daily target: '+JSON.stringify(invalid), () => {
+      // Arrange
+      const h=createHarness();h.api.openDashboard();saveDaily(h,'45');
+
+      // Act
+      saveDaily(h,invalid);
+
+      // Assert
+      assert.equal(h.api.dailyTargetMinutes(),45);
+      assert.match(h.field('daily-setting-status').textContent,/Enter a whole number/);
+    });
+  }
+
+  test('caps a completed daily progress bar while retaining the actual total', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([session('today',{playbackMs:3600000,studyMs:1800000})])});
+
+    // Act
+    h.api.openDashboard();
+
+    // Assert
+    assert.equal(h.field('today').textContent,'1h 30m');
+    assert.equal(h.field('daily-status').textContent,'Daily target reached');
+    assert.equal(h.field('daily-track').getAttribute('aria-valuenow'),100);
+    const totalWidth=parseFloat(h.field('daily-play-fill').style.width)+parseFloat(h.field('daily-study-fill').style.width);
+    assert.ok(Math.abs(totalWidth-100)<0.00001);
+  });
+
+  test('shows the seven-day window, stacked activity and targets met', () => {
+    // Arrange
+    const entries=[
+      session('outside',{day:'2026-12-22',playbackMs:3600000}),
+      session('oldest',{day:'2026-12-23',playbackMs:1800000,studyMs:1800000}),
+      session('partial',{day:'2026-12-28',playbackMs:1200000}),
+      session('today',{playbackMs:3600000})
+    ];
+    const h=createHarness({storage:sessionStore(entries)});
+
+    // Act
+    h.api.openDashboard();
+    const columns=h.field('chart').children;
+    const firstBar=columns[0].children[1].children[0];
+
+    // Assert
+    assert.equal(h.field('seven-total').textContent,'2h 20m');
+    assert.equal(h.field('weekly-consistency').textContent,'3/7 active days · 2/7 daily targets met');
+    assert.equal(columns.length,7);
+    assert.equal(firstBar.children[0].style.height,'50%');
+    assert.equal(firstBar.children[1].style.height,'50%');
+    assert.equal(columns[1].children[1].children[0].style.height,'0px');
+    assert.match(columns[0].getAttribute('aria-label'),/Target reached/);
+    assert.equal(columns[6].children[2].textContent,'Today');
+  });
+
+  test('resets the daily display at midnight without changing past records', () => {
+    // Arrange
+    const entries=[session('previous',{playbackMs:3600000})];
+    const h=createHarness({time:'2026-12-29T23:59:59Z',storage:sessionStore(entries)});
+    h.api.openDashboard();
+
+    // Act
+    h.advance(2000);h.api.updateDashboard();
+
+    // Assert
+    assert.equal(h.field('today').textContent,'0s');
+    assert.equal(h.field('daily-status').textContent,'1h 00m left today');
+    assert.equal(h.field('weekly-consistency').textContent,'1/7 active days · 1/7 daily targets met');
+    assert.deepEqual(plain(h.api.records()),entries);
+  });
+});
+
+describe('History search and filters', () => {
+  function examples(){
+    return [
+      session('named',{title:'Example Anime - Episode 1',playbackMs:120000}),
+      session('generic',{title:'bettermelon',playbackMs:60000}),
+      session('old',{day:'2026-12-20'}),
+      session('video',{title:'Tokyo walk',source:'YouTube',url:'https://www.youtube.com/watch?v=tokyo',youtubeChannel:{name:'Japanese Vlogs',url:'https://www.youtube.com/@JapaneseVlogs'}}),
+      session('manual',{title:'Speaking practice',source:'Manual',url:'',day:'2026-12-28'})
+    ];
+  }
+  function filter(h,{query='',source='all',period='all'}={}){
+    h.field('history-query').value=query;
+    h.field('history-source').value=source;
+    h.field('history-period').value=period;
+    h.field('history-query').oninput();
+  }
+
+  test('matches anime titles and includes complete merged daily rows', () => {
+    // Arrange
+    const entries=examples(),h=createHarness({storage:sessionStore(entries)});
+    h.api.openDashboard();
+
+    // Act
+    filter(h,{query:'EXAMPLE episode 1',period:'today'});
+    const group=h.field('history').children[0];
+    const row=group.children[1].children[0];
+
+    // Assert
+    assert.equal(h.field('history-summary').textContent,'1 matching daily entry · 3m 00s');
+    assert.equal(h.field('history').children.length,1);
+    assert.equal(row.className,'entry merged-entry');
+    assert.equal(row.children[0].children[1].textContent,'3m 00s');
+    assert.match(row.children[1].textContent,/2 sessions/);
+    assert.equal(h.api.records().length,5);
+  });
+
+  test('matches YouTube channel names and video titles in either grouping mode', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore(examples())});
+    h.api.openDashboard();
+
+    // Act
+    filter(h,{query:'Japanese Vlogs Tokyo',source:'YouTube'});
+    const group=h.field('history').children[0];
+    h.field('history-mode').value='date';h.field('history-mode').onchange();
+
+    // Assert
+    assert.equal(group.children[0].children[0].children[0].textContent,'Japanese Vlogs');
+    assert.equal(h.field('history-summary').textContent,'1 matching daily entry · 1m 00s');
+    assert.equal(h.field('history').children.filter(r=>r.tagName==='ARTICLE').length,1);
+    assert.equal(h.field('history').children[1].children[0].children[0].textContent,'Tokyo walk');
+  });
+
+  test('combines date and source filters without changing dashboard totals or exports', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore(examples())});
+    h.api.openDashboard();
+    const lifetime=h.field('completed').textContent;
+
+    // Act
+    filter(h,{source:'BetterMelon',period:'7'});
+    h.api.updateDashboard();
+    h.field('json').onclick();
+
+    // Assert
+    assert.equal(h.field('history-summary').textContent,'1 matching daily entry · 3m 00s');
+    assert.equal(h.field('completed').textContent,lifetime);
+    assert.equal(JSON.parse(h.api.getDownload().data).entries.length,5);
+    assert.equal(h.field('history-clear').hidden,false);
+  });
+
+  test('clearing filters restores all entries after an empty result', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore(examples())});
+    h.api.openDashboard();
+
+    // Act
+    filter(h,{query:'not present',period:'30'});
+    const empty=h.field('history').children[0].textContent;
+    h.field('history-clear').onclick();
+
+    // Assert
+    assert.match(empty,/No matching sessions/);
+    assert.equal(h.field('history-summary').hidden,true);
+    assert.equal(h.field('history-clear').hidden,true);
+    assert.equal(h.field('history-query').value,'');
+    assert.equal(h.field('history-period').value,'all');
+    assert.equal(h.field('history-source').value,'all');
+    assert.equal(h.field('history').children.length,3);
+  });
+});

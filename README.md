@@ -23,8 +23,9 @@ Immersion Tracker works alongside **Migaku**. Automatic tracking only starts whe
 - **Playback and study time** — distinguish time spent playing a video from time spent paused to look up vocabulary or study subtitles.
 - **Minimal video overlay** — an elapsed session timer with independent pause/resume, drag-to-reposition and a dedicated dashboard button (right-click also works).
 - **Configurable goal** — set a lifetime immersion target in hours (default: 1,400). Change the goal without resetting your history.
-- **Progress dashboard** — remaining time, completion percentage, daily and weekly totals, lifetime playback and study time, next milestone, seven-day activity chart and estimated completion date.
-- **Session history** — automatically capture the video title, source, session timestamps and recorded duration. BetterMelon sessions are grouped by anime and YouTube sessions by channel by default, with cumulative playback and study totals. Repeat sessions for the same identifiable episode or YouTube video on the same day appear as one combined row. Switch to the date view, or add, edit and delete entries manually.
+- **Daily target** — aim for a configurable number of minutes of combined playback and study each day (default: 60). See today’s remaining time and progress at a glance.
+- **Progress dashboard** — lifetime countdown, completion percentage, weekly total, lifetime playback and study time, next milestone, a seven-day stacked activity chart with daily targets met, and estimated completion date.
+- **Session history** — automatically capture the video title, source, session timestamps and recorded duration. BetterMelon sessions are grouped by anime and YouTube sessions by channel by default, with cumulative playback and study totals. Repeat sessions for the same identifiable episode or YouTube video on the same day appear as one combined row. Switch to the date view, search for anime, channels or video titles, filter by source or date, or add, edit and delete entries manually.
 - **Anime cover and rating** — automatically look up MyAnimeList cover art, score, vote count, release year, status, genres, studios, episode count and duration (can be disabled) through [Tenrai](https://tenrai.org/), with a local cache and a BetterMelon episode thumbnail as fallback.
 - **Learning details** — capture BetterMelon episode difficulty, word counts, and speech statistics when exposed by the current watch page.
 - **Idle and background protection** — stop counting during inactive study pauses, hidden tabs, recognised YouTube advertisements and detected buffering. Best-effort coordination reduces double counting across tabs. Tracking pauses if another tab edits or deletes the current saved session.
@@ -120,6 +121,12 @@ Automatic time requires a visible video tab and detected active Migaku controls.
 
 The remaining time, completion percentage, milestones and projected completion date update immediately. Recorded immersion is preserved even when the goal changes.
 
+The separate **Daily immersion target** setting accepts 0–1,440 whole minutes (default: 60). Click **Save** next to that setting to change it; enter 0 to disable the daily goal. Playback and eligible paused study both count. The seven-day chart shows each day’s split and compares it to your currently configured target. Every new day starts at zero; missed time is never carried forward.
+
+### Find past sessions
+
+Search for an anime, YouTube channel or individual video/episode title. Combine search with a source filter and a time range (today, last 7 days, last 30 days or all time), in either history grouping mode. Matches include every constituent record of a merged daily row. Filters affect history only, not the lifetime countdown, daily progress, charts or backup contents. Use **Clear** to reset them.
+
 Settings also include the **study pause idle limit** (1–30 minutes, default 5) and the option to reset the counter's position.
 
 ### Anime artwork and rating
@@ -134,9 +141,9 @@ Session data and settings are stored using the userscript manager's storage. Rec
 
 From the dashboard:
 
-- **Export JSON** — save a backup of your sessions and current goal.
+- **Export JSON** — save a backup of your sessions, lifetime goal and daily target.
 - **Export CSV** — export session records for analysis in spreadsheets, including channel name and URL when captured.
-- **Import JSON** — restore or merge compatible backups, skipping existing session IDs. The currently configured goal is retained.
+- **Import JSON** — restore or merge compatible backups, skipping existing session IDs. The currently configured lifetime goal and daily target are retained.
 - **Add entry / Edit / Delete** — correct records or log immersion manually. A merged daily row shows the sum of the matching records without rewriting them. Saving an edit to that row replaces those records with one combined entry; deleting it deletes all matching sessions after confirmation. Unchanged backups retain individual records.
 
 Regular JSON backups are recommended, particularly before uninstalling the script, changing browser profiles or upgrading from the previous **Project 1400** name. Disabling or removing a userscript or browser profile may make its local history unavailable. Data is not automatically synced by Immersion Tracker.
@@ -164,7 +171,7 @@ node --check migaku-immersion-tracker.user.js
 node --test test.cjs
 ```
 
-Tests use Node's built-in test runner, independently arranged fixtures and explicit Arrange–Act–Assert sections. `test-fixture.cjs` contains the simulated DOM, clock, storage and request doubles; `test.cjs` contains named behavioural tests grouped by feature. Coverage includes timing, Migaku gating, video navigation, overlay interaction, settings, cross-tab conflicts, title/episode metadata, daily merging, YouTube channel detection and grouping, and optional MAL lookup, matching, caching and error handling. They are synthetic regressions, not live browser or remote API compatibility tests.
+Tests use Node's built-in test runner, independently arranged fixtures and explicit Arrange–Act–Assert sections. `test-fixture.cjs` contains the simulated DOM, clock, storage and request doubles; `test.cjs` contains named behavioural tests grouped by feature. Coverage includes timing, Migaku gating, video navigation, overlay interaction, settings, cross-tab conflicts, title/episode metadata, daily merging, YouTube channel detection and grouping, daily targets, seven-day consistency, history filtering, and optional MAL lookup, matching, caching and error handling. They are synthetic regressions, not live browser or remote API compatibility tests.
 
 Before relying on a new version, test it on a supported video with Migaku enabled, independently pause/resume the counter, switch tabs, reload, enter/exit fullscreen, and check that your saved totals and backups are correct.
 

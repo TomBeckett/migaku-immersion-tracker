@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.7 — 2026-12-29
+
+- Add a configurable daily immersion target (60 minutes by default; 0 disables it), with a playback/study breakdown and remaining time.
+- Show a stacked seven-day activity chart with active days, daily targets met and target markers.
+- Search and filter session history by anime, episode, YouTube channel, video title, source and date range without changing lifetime totals or exports.
+- Keep combined daily rows intact when filtering and retain current targets on backup import.
+- Extend the isolated Arrange–Act–Assert regression suite for daily targets, midnight rollover, weekly consistency and history filters.
+
 ## 1.3.6 — 2026-12-29
 
 - Group YouTube history by detected channel, retaining separate videos and merged daily rows, channel links, and cumulative playback and study totals.

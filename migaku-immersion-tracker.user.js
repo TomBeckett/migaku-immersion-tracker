@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Immersion Tracker
 // @namespace    migaku-export
-// @version      1.3.6
+// @version      1.3.7
 // @homepageURL  https://github.com/TomBeckett/migaku-immersion-tracker
 // @supportURL   https://github.com/TomBeckett/migaku-immersion-tracker/issues
 // @updateURL    https://raw.githubusercontent.com/TomBeckett/migaku-immersion-tracker/main/migaku-immersion-tracker.user.js
@@ -45,10 +45,12 @@
 
   function start() {
   // Sessions stay in userscript storage. Optional MAL lookups send only a series title to Tenrai.
-  const VERSION = '1.3.6';
+  const VERSION = '1.3.7';
   const APP_NAME = 'Immersion Tracker';
   const DEFAULT_GOAL_HOURS = 1400;
   const MAX_GOAL_HOURS = 100000;
+  const DEFAULT_DAILY_MINUTES = 60;
+  const MAX_DAILY_MINUTES = 1440;
   const HOUR_MS = 3600000;
   // Keep the legacy namespace/storage keys: an edit of an existing installation
   // must not invalidate its saved immersion history or display preferences.
@@ -65,7 +67,7 @@
   const MAL_RATE_LIMIT_KEY = 'p1400.mal.tenrai.rate-limit-until';
   const MAL_TTL = 30 * 86400000, MAL_MISS_TTL = 86400000, MAL_RETRY_TTL = 5 * 60000;
   const MAL_RATE_LIMIT_TTL = 60000, MAL_REQUEST_GAP = 2000;
-  const DEFAULTS = { studyIdleMinutes: 5, goalHours: DEFAULT_GOAL_HOURS, malMetadata: true };
+  const DEFAULTS = { studyIdleMinutes: 5, goalHours: DEFAULT_GOAL_HOURS, dailyTargetMinutes: DEFAULT_DAILY_MINUTES, malMetadata: true };
   const TAB = makeId();
   const source = /(^|\.)youtube\.com$/i.test(location.hostname) ? 'YouTube' : 'BetterMelon';
   let settings = { ...DEFAULTS, ...GM_getValue(SETTINGS, {}) };
@@ -76,6 +78,14 @@
   }
   function goalHours() {
     return validGoalHours(settings.goalHours) ? Number(settings.goalHours) : DEFAULT_GOAL_HOURS;
+  }
+  function validDailyMinutes(value) {
+    if((typeof value!=='string'&&typeof value!=='number')||String(value).trim()==='')return false;
+    const minutes=Number(value);
+    return Number.isSafeInteger(minutes)&&minutes>=0&&minutes<=MAX_DAILY_MINUTES;
+  }
+  function dailyTargetMinutes() {
+    return validDailyMinutes(settings.dailyTargetMinutes)?Number(settings.dailyTargetMinutes):DEFAULT_DAILY_MINUTES;
   }
   function persistSettings(patch) {
     settings = { ...DEFAULTS, ...GM_getValue(SETTINGS, {}), ...patch };
@@ -101,6 +111,20 @@
   function dayAgo(n) { const d = new Date(); d.setDate(d.getDate() - n); return dayKey(d); }
   function total(e) { return e.playback_ms + e.study_ms; }
   function sum(entries) { return entries.reduce((acc, e) => acc + total(e), 0); }
+  function summarizeDays(entries) {
+    const days=new Map();
+    for(const e of entries){
+      if(!days.has(e.day))days.set(e.day,{playback_ms:0,study_ms:0});
+      const d=days.get(e.day);d.playback_ms+=e.playback_ms;d.study_ms+=e.study_ms;
+    }
+    return days;
+  }
+  function shortChartTime(ms) {
+    if(!ms)return '—';
+    if(ms<60000)return '<1m';
+    if(ms<3600000)return Math.floor(ms/60000)+'m';
+    return (ms/3600000).toFixed(1).replace(/\.0$/,'')+'h';
+  }
   function sourceURL() {
     const u = new URL(location.href);
     // Keep useful episode/video identifiers but omit tracking and session parameters.
@@ -694,8 +718,15 @@
     .track { height:6px; background:#35373e; border-radius:99px; overflow:hidden; }
     .fill { background:#70d8a5; border-radius:99px; height:100%; }
     .progress-meta { display:flex; justify-content:space-between; margin-top:9px; color:#b5b7c1; font-size:12px; }
-    .stats { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin:19px 0; }
-    .stat { background:#202126; border:1px solid #2b2d33; padding:12px; border-radius:11px; min-width:0; }
+    .daily-card { background:#202126; border:1px solid #363940; border-radius:12px; padding:13px 15px; margin:0 0 15px; }
+    .daily-value { font-size:23px; font-weight:700; letter-spacing:-.035em; font-variant-numeric:tabular-nums; }
+    .daily-status { font-size:12px; font-weight:650; text-align:right; color:#b5b7c1; }
+    .daily-status.complete { color:#70d8a5; }
+    .daily-card .mix { height:7px; margin:8px 0; }
+    .daily-parts { gap:12px; flex-wrap:wrap; margin-top:7px; font-size:11px; }
+    .stats { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:10px; margin:19px 0; }
+    .stat { grid-column:span 2; background:#202126; border:1px solid #2b2d33; padding:12px; border-radius:11px; min-width:0; }
+    .stat.wide { grid-column:span 3; }
     .stat .value { font-weight:650; font-size:19px; line-height:1.4; letter-spacing:-.025em; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
     .green { color:#70d8a5; } .amber { color:#e1b77a; }
     h2 { font-size:16px; margin:0; font-weight:650; letter-spacing:-.02em; }
@@ -704,9 +735,17 @@
     .projection strong { display:block; margin-top:3px; font-size:14px; }
     .chart { display:grid; grid-template-columns:repeat(7,1fr); gap:9px; margin-top:15px; height:110px; align-items:end; }
     .bar-col { display:flex; height:100%; flex-direction:column; align-items:center; justify-content:flex-end; gap:5px; min-width:0; font-size:11px; color:#a4a7b1; }
-    .bar-area { display:flex; align-items:flex-end; justify-content:center; height:68px; width:100%; }
-    .bar { width:65%; max-width:35px; min-height:2px; border-radius:4px 4px 2px 2px; background:#426f5e; }
-    .bar.today { background:#70d8a5; }
+    .bar-area { position:relative; display:flex; align-items:flex-end; justify-content:center; height:68px; width:100%; }
+    .bar { display:flex; flex-direction:column-reverse; width:65%; max-width:35px; border-radius:4px 4px 2px 2px; overflow:hidden; }
+    .bar .play { background:#70d8a5; }
+    .bar .study { background:#e1b77a; }
+    .goal-line { position:absolute; height:0; left:0; right:0; border-top:1px dashed #a4a7b1; pointer-events:none; }
+    .chart-key { justify-content:center; flex-wrap:wrap; gap:12px; font-size:11px; margin-top:9px; }
+    .chart-key .muted { font-size:11px; }
+    .history-search { width:100%; }
+    .history-controls { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:8px; }
+    .history-controls select { flex:1 1 auto; min-width:0; font-size:12px; padding:7px; }
+    .history-summary { font-size:12px; color:#a4a7b1; margin-top:8px; }
     .day { display:flex; align-items:center; justify-content:space-between; margin:18px 0 7px; color:#b5b7c1; font-size:12px; font-weight:650; }
     .anime-group { border:1px solid #303238; border-radius:11px; margin:10px 0; background:#1a1b20; }
     .anime-group > summary { padding:12px; color:#e9eaf0; }
@@ -755,7 +794,7 @@
     .formgrid label.full { grid-column:1/-1; }
     .msg { color:#e1b77a; font-size:12px; margin-top:9px; }
     .note { font-size:11px; color:#a4a7b1; line-height:1.55; margin-top:12px; }
-    @media(max-width:480px) { .panel { padding:16px; } .backdrop { padding:8px; } .stats { grid-template-columns:repeat(2,minmax(0,1fr)); } .stat .value { font-size:17px; } .projection { grid-template-columns:1fr; } .chart { gap:3px; } .entry-time {font-size:15px;} }
+    @media(max-width:480px) { .panel { padding:16px; } .backdrop { padding:8px; } .stats { grid-template-columns:repeat(2,minmax(0,1fr)); } .stat,.stat.wide {grid-column:span 1;} .stat:nth-child(3){grid-column:1/-1;} .stat .value { font-size:17px; } .projection { grid-template-columns:1fr; } .chart { gap:3px; } .entry-time {font-size:15px;} }
   `;
   const host = document.createElement('div');
   host.id = 'immersion-tracker-root';
@@ -787,18 +826,27 @@
         <div class="progress-meta"><span id="completed">0s completed</span><span id="percent">0.00%</span></div>
         <div class="muted" id="goal-display" style="margin-top:8px">Goal: —</div>
       </div>
+      <div class="daily-card">
+        <div class="row between"><strong>Today's immersion</strong><span class="daily-status" id="daily-status">—</span></div>
+        <div class="row" style="align-items:baseline;gap:5px"><span class="daily-value" id="today">0s</span><span class="muted" id="daily-target-display"></span></div>
+        <div class="mix" id="daily-track" role="progressbar" aria-label="Daily immersion goal" aria-valuemin="0" aria-valuemax="100"><div class="play" id="daily-play-fill"></div><div class="study" id="daily-study-fill"></div></div>
+        <div class="row daily-parts"><span class="green" id="today-playback">0s playback</span><span class="amber" id="today-study">0s study</span></div>
+      </div>
       <div class="row between" style="padding:8px 0; border-bottom:1px solid #303238;"><span class="muted">Migaku on this page</span><span id="migaku-detection" class="muted" role="status">Checking…</span></div>
       <div class="row between" style="padding:8px 0; border-bottom:1px solid #303238;"><span class="muted">Player</span><span id="player-status" class="muted" role="status">Checking…</span></div>
       <div class="stats">
         <div class="stat"><div class="muted">Current session</div><div class="value green" id="current">00:00:00</div></div>
-        <div class="stat"><div class="muted">Today</div><div class="value" id="today">0s</div></div>
         <div class="stat"><div class="muted">This week</div><div class="value" id="week">0s</div></div>
-        <div class="stat"><div class="muted">Playback</div><div class="value" id="play-total">0s</div></div>
-        <div class="stat"><div class="muted">Paused study</div><div class="value" id="study-total">0s</div></div>
         <div class="stat"><div class="muted">Next milestone</div><div class="value" id="milestone">—</div><div class="muted" id="milestone-left"></div></div>
+        <div class="stat wide"><div class="muted">Lifetime playback</div><div class="value" id="play-total">0s</div></div>
+        <div class="stat wide"><div class="muted">Lifetime paused study</div><div class="value" id="study-total">0s</div></div>
       </div>
       <div class="projection"><div><div class="muted">Rolling daily average</div><strong id="average">—</strong></div><div><div class="muted">Projected completion</div><strong id="projection">—</strong></div></div>
-      <div class="section"><div class="row between"><h2>Last 7 days</h2><span class="muted" id="seven-total">0s</span></div><div class="chart" id="chart"></div></div>
+      <div class="section"><div class="row between"><h2>Last 7 days</h2><span class="muted" id="seven-total">0s</span></div>
+        <div class="muted" id="weekly-consistency" style="margin-top:4px">0/7 active days</div>
+        <div class="chart" id="chart"></div>
+        <div class="row chart-key"><span class="green">● Playback</span><span class="amber">● Study</span><span id="chart-target-key" class="muted">– – Daily target</span></div>
+      </div>
       <div class="section"><div class="row between"><h2>Session history</h2><button class="btn" id="add">+ Add entry</button></div>
         <div class="editor" id="editor" hidden>
           <h2 id="editor-title">Add immersion</h2>
@@ -814,7 +862,14 @@
             <div class="msg" id="edit-error" role="status"></div>
           </form>
         </div>
-        <div class="row between" style="margin:10px 0"><label class="muted" for="history-mode">Group sessions</label><select id="history-mode"><option value="anime">By anime / channel</option><option value="date">By date</option></select></div>
+        <input class="history-search" id="history-query" type="search" autocomplete="off" placeholder="Search anime, channels or videos" aria-label="Search session history" style="margin-top:12px">
+        <div class="history-controls">
+          <select id="history-mode" aria-label="Group sessions"><option value="anime">By anime / channel</option><option value="date">By date</option></select>
+          <select id="history-source" aria-label="Filter by source"><option value="all">All sources</option><option value="BetterMelon">BetterMelon</option><option value="YouTube">YouTube</option><option value="Manual">Manual</option></select>
+          <select id="history-period" aria-label="Filter by date"><option value="all">All time</option><option value="today">Today</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option></select>
+          <button class="btn subtle" id="history-clear" hidden>Clear</button>
+        </div>
+        <div class="history-summary" id="history-summary" role="status" hidden></div>
         <div id="history"></div><button class="btn" id="more" hidden>Show more</button>
       </div>
       <div class="section"><details><summary>Settings</summary>
@@ -823,6 +878,11 @@
           <div class="row" style="flex-wrap:wrap;justify-content:flex-end"><input type="number" id="goal-hours" min="1" max="100000" step="1" style="width:100px" aria-label="Immersion goal in hours"><span class="muted">hours</span><button class="btn" id="save-goal">Save</button></div>
         </div>
         <div class="msg" id="goal-status" role="status"></div>
+        <div class="setting">
+          <label for="daily-minutes"><strong>Daily immersion target</strong><br><span class="muted">Playback + study. Set 0 to disable.</span></label>
+          <div class="row" style="flex-wrap:wrap;justify-content:flex-end"><input type="number" id="daily-minutes" min="0" max="1440" step="1" style="width:80px" aria-label="Daily immersion target in minutes"><span class="muted">minutes</span><button class="btn" id="save-daily">Save</button></div>
+        </div>
+        <div class="msg" id="daily-setting-status" role="status"></div>
         <div class="note">Automatic tracking requires active Migaku video controls on both BetterMelon and YouTube. This requirement cannot be bypassed by clicking the timer.</div>
         <label class="setting"><span>Study pause idle limit<br><span class="muted">Minutes since last interaction while paused.</span></span><input type="number" id="idle-limit" min="1" max="30" step="1" style="width:70px"></label>
         <label class="setting"><span><strong>MyAnimeList artwork and details</strong><br><span class="muted">On by default, via Tenrai. Sends anime titles only and loads MAL cover images. Turn off to stop lookups.</span></span><input type="checkbox" id="mal-metadata"></label>
@@ -839,7 +899,8 @@
   let position = GM_getValue(POSITION, null);
   let drag = null, releaseGuard = null, lastContextAt = -Infinity;
   let editId = null, editFingerprint = null, historyLimit = 30, lastHistorySignature = '', lastFocus = null;
-  let historyMode = 'anime';
+  let historyMode = 'anime', historyQuery='', historySource='all', historyPeriod='all';
+  let lastChartSignature='';
   const expandedGroups = new Map(), groupLimits = new Map();
   let editGroup = null;
   function mountHost() {
@@ -1019,6 +1080,8 @@
     settings={...DEFAULTS,...GM_getValue(SETTINGS,{})};
     $('goal-hours').value=goalHours();
     $('goal-status').textContent='';
+    $('daily-minutes').value=dailyTargetMinutes();
+    $('daily-setting-status').textContent='';
     $('idle-limit').value=clamp(Number(settings.studyIdleMinutes)||5,1,30);
     $('mal-metadata').checked=settings.malMetadata===true;
     lastHistorySignature=''; historyDirty=true;
@@ -1052,6 +1115,19 @@
     if(e.key==='Enter'){e.preventDefault();saveGoal();}
   });
   $('goal-hours').oninput=()=>{$('goal-status').textContent='';};
+  function saveDailyTarget() {
+    const value=$('daily-minutes').value;
+    if(!validDailyMinutes(value)){
+      set('daily-setting-status','Enter a whole number from 0 to 1,440 minutes.');return;
+    }
+    persistSettings({dailyTargetMinutes:Number(value)});
+    $('daily-minutes').value=dailyTargetMinutes();
+    set('daily-setting-status',dailyTargetMinutes()?'Daily target saved.':'Daily target disabled.');
+    updateDashboard();
+  }
+  $('save-daily').onclick=saveDailyTarget;
+  $('daily-minutes').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();saveDailyTarget();}});
+  $('daily-minutes').oninput=()=>set('daily-setting-status','');
   $('idle-limit').onchange=()=>{
     persistSettings({studyIdleMinutes:clamp(Math.round(Number($('idle-limit').value)||5),1,30)});
     $('idle-limit').value=settings.studyIdleMinutes;
@@ -1062,6 +1138,54 @@
   };
   $('reset-position').onclick=()=>{position=null;GM_deleteValue(POSITION);tick();};
   function set(id, value) { $(id).textContent=value; }
+  function renderDailyGoal(day) {
+    const playback=day?.playback_ms||0,study=day?.study_ms||0,time=playback+study,target=dailyTargetMinutes()*60000;
+    set('today',duration(time));
+    set('today-playback',duration(playback)+' playback');
+    set('today-study',duration(study)+' study');
+    set('daily-target-display',target?' / '+duration(target):'');
+    const complete=target>0&&time>=target;
+    set('daily-status',target?(complete?'Daily target reached':duration(Math.ceil((target-time)/1000)*1000)+' left today'):'Daily target off');
+    $('daily-status').classList.toggle('complete',complete);
+    const track=$('daily-track');
+    track.hidden=!target;
+    const fraction=target?clamp(time/target,0,1):0;
+    const percent=100*fraction;
+    $('daily-play-fill').style.width=(time?percent*playback/time:0)+'%';
+    $('daily-study-fill').style.width=(time?percent*study/time:0)+'%';
+    track.setAttribute('aria-valuenow',Math.round(percent));
+    track.setAttribute('aria-valuetext',target?duration(time)+' of '+duration(target):'Daily target disabled');
+  }
+  function renderWeekChart(days,today) {
+    const target=dailyTargetMinutes()*60000;
+    const series=Array.from({length:7},(_,i)=>{
+      const key=dayAgo(6-i),d=days.get(key)||{playback_ms:0,study_ms:0};
+      return{key,play:d.playback_ms,study:d.study_ms,n:total(d)};
+    });
+    const active=series.filter(d=>d.n>0).length,hits=target?series.filter(d=>d.n>=target).length:0;
+    set('seven-total',duration(series.reduce((n,d)=>n+d.n,0)));
+    set('weekly-consistency',active+'/7 active days'+(target?' · '+hits+'/7 daily targets met':''));
+    $('chart-target-key').hidden=!target;
+    // Avoid replacing an unchanged seven-day chart on every timer tick.
+    const signature=JSON.stringify([today,target,series.map(x=>[Math.floor(x.play/1000),Math.floor(x.study/1000)])]);
+    if(signature===lastChartSignature)return;
+    lastChartSignature=signature;
+    const max=Math.max(3600000,target,...series.map(e=>e.n));
+    const chart=$('chart');chart.replaceChildren();
+    for(const d of series){
+      const c=make('div','bar-col'),area=make('div','bar-area'),bar=make('div','bar');
+      bar.style.height=(d.n?Math.max(2,d.n/max*68):0)+'px';
+      const play=make('div','play'),study=make('div','study');
+      play.style.height=(d.n?100*d.play/d.n:0)+'%';study.style.height=(d.n?100*d.study/d.n:0)+'%';
+      bar.append(play,study);area.append(bar);
+      if(target){const line=make('div','goal-line');line.style.bottom=target/max*68+'px';area.append(line);}
+      c.title=dayDate(d.key).toLocaleDateString('en-GB')+' · '+duration(d.play)+' playback · '+duration(d.study)+' study'+(target&&d.n>=target?' · Target reached':'');
+      c.setAttribute('role','img');c.setAttribute('aria-label',c.title);
+      const label=make('span',target&&d.n>=target?'green':'',shortChartTime(d.n));
+      c.append(label,area,make('span',d.key===today?'green':'',d.key===today?'Today':dayDate(d.key).toLocaleDateString('en-GB',{weekday:'short'})));
+      chart.append(c);
+    }
+  }
   function updateDashboard(now=Date.now()) {
     dashUpdateAt=now;
     const detection = $('migaku-detection');
@@ -1072,7 +1196,7 @@
     player.textContent = media ? 'Detected — ' + stateLabel : 'Not detected — ' + playerScan.inaccessibleFrames + ' inaccessible frame(s)';
     player.title = diagnosticText();
     const entries=records(), lifetime=sum(entries);
-    const today=dayKey(), monday=new Date();
+    const today=dayKey(), monday=new Date(), dayTotals=summarizeDays(entries);
     monday.setDate(monday.getDate()-(monday.getDay()+6)%7);
     const mondayKey=dayKey(monday);
     const play=entries.reduce((s,e)=>s+e.playback_ms,0);
@@ -1086,7 +1210,7 @@
     const p=clamp(lifetime/target*100,0,100);set('percent',p.toFixed(2)+'%');
     $('progress').style.width=p+'%';
     set('current',clock(record?total(record):lastFinishedMs));
-    set('today',duration(sum(entries.filter(e=>e.day===today))));
+    renderDailyGoal(dayTotals.get(today));
     set('week',duration(sum(entries.filter(e=>e.day>=mondayKey&&e.day<=today))));
     set('play-total',duration(play));set('study-total',duration(study));
     // Keep the original 50-hour checkpoints for larger goals; provide smaller
@@ -1103,21 +1227,12 @@
     const projected=new Date(); const daysToGo=average>0?Math.ceil(remaining/average):Infinity;
     if(Number.isFinite(daysToGo)&&daysToGo<36500)projected.setDate(projected.getDate()+daysToGo);
     set('projection',remaining===0?'Goal reached':average>0&&daysToGo<36500?projected.toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'}):'More data needed');
-    const series=Array.from({length:7},(_,i)=>{const key=dayAgo(6-i);return{key,n:sum(entries.filter(e=>e.day===key))};});
-    set('seven-total',duration(series.reduce((s,e)=>s+e.n,0)));
-    const max=Math.max(3600000,...series.map(e=>e.n));
-    const chart=$('chart');chart.replaceChildren();
-    for(const d of series){
-      const c=make('div','bar-col'), area=make('div','bar-area'), bar=make('div','bar'+(d.key===today?' today':''));
-      bar.style.height=Math.max(2,d.n/max*68)+'px';
-      c.title=dayDate(d.key).toLocaleDateString('en-GB')+' · '+duration(d.n);
-      c.append(make('span','',d.n>0?(d.n/3600000).toFixed(1)+'h':'—'),area,make('span','',dayDate(d.key).toLocaleDateString('en-GB',{weekday:'short'})));area.append(bar);chart.append(c);
-    }
+    renderWeekChart(dayTotals,today);
     // Avoid replacing a focused history button while the user is interacting.
     if(settings.malMetadata===true&&now>=malRefreshAt&&document.visibilityState==='visible'){
       malRefreshAt=Infinity;historyDirty=true;
     }
-    const signature=entries.map(e=>e.id+':'+Math.floor(total(e)/1000)+':'+e.title+':'+e.day+':'+e.playback_ms+':'+JSON.stringify(e.episode_info||null)+':'+JSON.stringify(e.youtube_channel||null)).join('|')+'#'+historyMode+'#'+historyLimit+'#'+settings.malMetadata;
+    const signature=entries.map(e=>e.id+':'+Math.floor(total(e)/1000)+':'+e.title+':'+e.day+':'+e.playback_ms+':'+JSON.stringify(e.episode_info||null)+':'+JSON.stringify(e.youtube_channel||null)).join('|')+'#'+historyMode+'#'+historyLimit+'#'+historyQuery+'#'+historySource+'#'+historyPeriod+'#'+today+'#'+settings.malMetadata;
     if(($('editor').hidden && !($('history').contains(shadow.activeElement))) && (historyDirty||signature!==lastHistorySignature) && (historyDirty||now-(updateDashboard.lastHistoryAt||0)>=5000)){
       renderHistory(entries);historyDirty=false;lastHistorySignature=signature;updateDashboard.lastHistoryAt=now;
     }
@@ -1483,12 +1598,48 @@
     parts.append(edit,del);
     entry.append(head,meta,mix,parts);return entry;
   }
+  // Select complete daily buckets rather than individual records, so the
+  // combined row, its duration and its edit/delete scope remain consistent.
+  function selectHistory(entries,groups,query,source,period) {
+    const normalize=value=>String(value||'').normalize('NFKC').toLowerCase();
+    const tokens=normalize(query).trim().split(/\s+/).filter(Boolean);
+    const active=tokens.length>0||source!=='all'||period!=='all';
+    const daily=mergeDailySessions(entries.map(e=>({e,displayTitle:e.title})));
+    if(!active)return {entries,groups,daily,active};
+    const labels=new Map();
+    for(const group of groups){
+      for(const {e,displayTitle} of group.entries)
+        labels.set(e.id,[group.label,group.channel?.url,displayTitle]);
+    }
+    const today=dayKey(),cutoff=period==='today'?today:period==='7'?dayAgo(6):period==='30'?dayAgo(29):null;
+    const matching=daily.filter(bucket=>{
+      const e=bucket.rows[0].e;
+      if(source!=='all'&&e.source!==source)return false;
+      if(cutoff&&(bucket.day<cutoff||bucket.day>today))return false;
+      const searchable=normalize(bucket.rows.flatMap(({e})=>[e.title,e.source,...(labels.get(e.id)||[])]).join(' '));
+      return tokens.every(token=>searchable.includes(token));
+    });
+    const selected=new Set(matching.flatMap(b=>b.rows.map(({e})=>e.id)));
+    return {active,daily:matching,entries:entries.filter(e=>selected.has(e.id)),
+      groups:groups.map(g=>({...g,entries:g.entries.filter(({e})=>selected.has(e.id))})).filter(g=>g.entries.length)};
+  }
   function renderHistory(entries) {
     const list=$('history');list.replaceChildren();
-    if(!entries.length)list.append(make('div','empty','No sessions yet. Start watching to record your first entry.'));
+    const currentChannel=readYouTubeChannel();
+    const allGroups=historyGroups(entries,currentChannel?{videoId:youtubeVideoId(sourceURL()),channel:currentChannel}:null);
+    const selection=selectHistory(entries,allGroups,historyQuery,historySource,historyPeriod);
+    const {groups,daily,active}=selection;
+    const hasRecords=entries.length>0;
+    entries=selection.entries;
+    $('history-clear').hidden=!active;
+    $('history-summary').hidden=!active;
+    set('history-summary',active?daily.length+' matching daily '+(daily.length===1?'entry':'entries')+' · '+duration(sum(entries)):'');
+    if(!entries.length){
+      list.append(make('div','empty',hasRecords?'No matching sessions. Try clearing the filters.':'No sessions yet. Start watching to record your first entry.'));
+      $('more').hidden=true;return;
+    }
     if(historyMode==='date'){
       let lastDay=null;
-      const daily=mergeDailySessions(entries.map(e=>({e,displayTitle:e.title})));
       for(const bucket of daily.slice(0,historyLimit)){
         if(bucket.day!==lastDay){
           const row=make('div','day');
@@ -1502,8 +1653,7 @@
       $('more').textContent='Show more entries';
       return;
     }
-    const currentChannel=readYouTubeChannel();
-    const groups=historyGroups(entries,currentChannel?{videoId:youtubeVideoId(sourceURL()),channel:currentChannel}:null), live=liveEpisodeDetails();
+    const live=liveEpisodeDetails();
     for(const [i,group] of groups.slice(0,historyLimit).entries()){
       const details=make('details','anime-group'), summary=make('summary',''), head=make('span','group-head');
       const play=group.entries.reduce((n,{e})=>n+e.playback_ms,0), study=group.entries.reduce((n,{e})=>n+e.study_ms,0);
@@ -1553,6 +1703,21 @@
     $('more').hidden=groups.length<=historyLimit;
     $('more').textContent='Show more groups';
   }
+  function changeHistoryFilters(){
+    historyQuery=$('history-query').value||'';
+    const source=$('history-source').value,period=$('history-period').value;
+    historySource=['BetterMelon','YouTube','Manual'].includes(source)?source:'all';
+    historyPeriod=['today','7','30'].includes(period)?period:'all';
+    historyLimit=30;groupLimits.clear();expandedGroups.clear();
+    historyDirty=true;renderHistory(records());
+  }
+  $('history-query').oninput=changeHistoryFilters;
+  $('history-source').onchange=changeHistoryFilters;
+  $('history-period').onchange=changeHistoryFilters;
+  $('history-clear').onclick=()=>{
+    $('history-query').value='';$('history-source').value='all';$('history-period').value='all';
+    changeHistoryFilters();
+  };
   $('history-mode').onchange=()=>{historyMode=$('history-mode').value;historyLimit=30;renderHistory(records());historyDirty=true;};
   $('more').onclick=()=>{historyLimit+=30;renderHistory(records());historyDirty=true;};
   function loadMergedRecords(bucket){
@@ -1648,7 +1813,7 @@
   }
   $('json').onclick=()=>{
     saveRecord(true);
-    download('immersion-tracker-'+dayKey()+'.json',JSON.stringify({schema_version:1,goal_hours:goalHours(),exported_at:new Date().toISOString(),entries:records().map(portable)},null,2),'application/json');
+    download('immersion-tracker-'+dayKey()+'.json',JSON.stringify({schema_version:1,goal_hours:goalHours(),daily_target_minutes:dailyTargetMinutes(),exported_at:new Date().toISOString(),entries:records().map(portable)},null,2),'application/json');
   };
   function csvCell(v){
     let s=String(v??'');
@@ -1694,7 +1859,9 @@
       for(const e of staged){GM_setValue(PREFIX+e.id,e);added++;}
       const goalNote=validGoalHours(data.goal_hours)&&Number(data.goal_hours)!==goalHours()
         ? ' Backup goal: '+Number(data.goal_hours).toLocaleString('en-GB')+'h (current goal retained).':'';
-      set('message','Imported '+added+' entries; '+skipped+' duplicates skipped.'+goalNote);historyDirty=true;renderHistory(records());updateDashboard();
+      const dailyNote=validDailyMinutes(data.daily_target_minutes)&&Number(data.daily_target_minutes)!==dailyTargetMinutes()
+        ? ' Backup daily target: '+data.daily_target_minutes+' min (current target retained).':'';
+      set('message','Imported '+added+' entries; '+skipped+' duplicates skipped.'+goalNote+dailyNote);historyDirty=true;renderHistory(records());updateDashboard();
     }catch(err){set('message','Import failed: '+err.message);}
   };
 
