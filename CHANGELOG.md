@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.4 — 2026-12-29
+
+- Replace the discontinued Jikan public API with the compatible Tenrai public API for MAL cover art and ratings.
+- Retain successful MAL cache entries but invalidate old provider failures and rate-limit state.
+- Limit the userscript’s cross-origin request permission to the new provider and document the change.
+
 ## 1.3.3 — 2026-12-29
 
 - Enable MyAnimeList artwork and rating by default while respecting a saved opt-out.

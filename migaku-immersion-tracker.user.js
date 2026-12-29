@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Immersion Tracker
 // @namespace    migaku-export
-// @version      1.3.3
+// @version      1.3.4
 // @homepageURL  https://github.com/TomBeckett/migaku-immersion-tracker
 // @supportURL   https://github.com/TomBeckett/migaku-immersion-tracker/issues
 // @updateURL    https://raw.githubusercontent.com/TomBeckett/migaku-immersion-tracker/main/migaku-immersion-tracker.user.js
@@ -22,7 +22,7 @@
 // @grant        GM_listValues
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
-// @connect      api.jikan.moe
+// @connect      api.tenrai.org
 // ==/UserScript==
 
 (() => {
@@ -44,8 +44,8 @@
   }
 
   function start() {
-  // Sessions stay in userscript storage. Optional MAL lookups send only a series title to Jikan.
-  const VERSION = '1.3.3';
+  // Sessions stay in userscript storage. Optional MAL lookups send only a series title to Tenrai.
+  const VERSION = '1.3.4';
   const APP_NAME = 'Immersion Tracker';
   const DEFAULT_GOAL_HOURS = 1400;
   const MAX_GOAL_HOURS = 100000;
@@ -59,7 +59,9 @@
   const SAVE_INTERVAL = 5000;
   const SESSION_GAP = 20 * 60 * 1000;
   const MAL_PREFIX = 'p1400.mal.v1.';
-  const MAL_RATE_LIMIT_KEY = 'p1400.mal.rate-limit-until';
+  const MAL_PROVIDER = 'tenrai';
+  const MAL_API = 'https://api.tenrai.org/v1';
+  const MAL_RATE_LIMIT_KEY = 'p1400.mal.tenrai.rate-limit-until';
   const MAL_TTL = 30 * 86400000, MAL_MISS_TTL = 86400000, MAL_RETRY_TTL = 5 * 60000;
   const MAL_RATE_LIMIT_TTL = 60000, MAL_REQUEST_GAP = 2000;
   const DEFAULTS = { studyIdleMinutes: 5, goalHours: DEFAULT_GOAL_HOURS, malMetadata: true };
@@ -759,7 +761,7 @@
         <div class="msg" id="goal-status" role="status"></div>
         <div class="note">Automatic tracking requires active Migaku video controls on both BetterMelon and YouTube. This requirement cannot be bypassed by clicking the timer.</div>
         <label class="setting"><span>Study pause idle limit<br><span class="muted">Minutes since last interaction while paused.</span></span><input type="number" id="idle-limit" min="1" max="30" step="1" style="width:70px"></label>
-        <label class="setting"><span><strong>MyAnimeList artwork and details</strong><br><span class="muted">On by default, via Jikan. Sends anime titles only and loads MAL cover images. Turn off to stop lookups.</span></span><input type="checkbox" id="mal-metadata"></label>
+        <label class="setting"><span><strong>MyAnimeList artwork and details</strong><br><span class="muted">On by default, via Tenrai. Sends anime titles only and loads MAL cover images. Turn off to stop lookups.</span></span><input type="checkbox" id="mal-metadata"></label>
         <button class="btn" id="reset-position">Reset counter position</button>
       </details></div>
       <div class="section actions"><button class="btn" id="json">Export JSON</button><button class="btn" id="csv">Export CSV</button><button class="btn" id="import">Import JSON</button><input id="import-file" type="file" accept=".json,application/json" hidden></div>
@@ -1098,7 +1100,8 @@
     return [...groups.values()];
   }
 
-  // Jikan is a public, unofficial MyAnimeList API. No account or API token
+  // Tenrai is a public, unofficial MyAnimeList API with a Jikan-compatible
+  // response schema. No account or API token
   // is required. Only an exact title match is accepted; ambiguous results
   // are left blank rather than displaying details for the wrong series.
   function malTitleKey(title) {
@@ -1136,9 +1139,10 @@
   function malCacheKey(title) { return MAL_PREFIX+shortText(title,240).normalize('NFKC').toLowerCase(); }
   function cachedMal(title) {
     const record=GM_getValue(malCacheKey(title),null);
-    // Keep successful v1.3.2 lookups but discard its undiagnosed negative cache.
+    // Reuse verified MAL matches, but never reuse failures from the retired
+    // Jikan endpoint or older unknown providers.
     return record && Number.isFinite(record.until) && record.until>Date.now() &&
-      (cleanMalInfo(record.info) || typeof record.reason==='string') ? record : null;
+      (cleanMalInfo(record.info) || (record.provider===MAL_PROVIDER && typeof record.reason==='string')) ? record : null;
   }
   function scheduleMalRefresh(at) { malRefreshAt=Math.min(malRefreshAt,at); }
   function malFailureLabel(reason) {
@@ -1162,14 +1166,14 @@
     let completed=false;
     const finish=(info,ttl,reason='')=>{
       if(completed)return;completed=true;malBusy=false;
-      GM_setValue(key,{until:Date.now()+ttl,info,reason});
+      GM_setValue(key,{until:Date.now()+ttl,info,reason,provider:MAL_PROVIDER});
       historyDirty=true;
       // Drive subsequent requests and expired failures even when history is static.
       scheduleMalRefresh(Math.max(Date.now(),nextMalAt));
     };
     const fail=reason=>finish(null,MAL_RETRY_TTL,reason);
     try {
-      GM_xmlhttpRequest({method:'GET',url:'https://api.jikan.moe/v4/anime?q='+encodeURIComponent(title)+'&sfw=true&limit=25',
+      GM_xmlhttpRequest({method:'GET',url:MAL_API+'/anime?q='+encodeURIComponent(title)+'&sfw=true&limit=25',
         anonymous:true,timeout:15000,responseType:'json',headers:{Accept:'application/json'},
         onload:response=>{
           if(response.status===429){

@@ -789,6 +789,23 @@ describe('Episode learning metadata and MyAnimeList artwork', () => {
     assert.equal(ambiguous,null);
   });
 
+  test('matches a Tenrai response using its English or Japanese title aliases', () => {
+    // Arrange
+    const {api}=createHarness();
+    const anime={...hit,title:'Example Anime',title_english:'Example Show',
+      title_japanese:'例のアニメ',titles:[{type:'English',title:'Example Show'},{type:'Japanese',title:'例のアニメ'}]};
+
+    // Act
+    const english=api.matchMalAnime('Example Show',[anime]);
+    const japanese=api.matchMalAnime('例のアニメ',[anime]);
+
+    // Assert
+    assert.equal(english.id,hit.mal_id);
+    assert.equal(japanese.id,hit.mal_id);
+    assert.equal(english.score,hit.score);
+    assert.equal(japanese.image,hit.images.jpg.image_url);
+  });
+
   test('rejects arbitrary imported image URLs', () => {
     // Arrange
     const {api}=createHarness();
@@ -818,6 +835,7 @@ describe('Episode learning metadata and MyAnimeList artwork', () => {
     assert.equal(h.api.cachedMal('Example Anime').info,null);
     assert.ok(h.api.cachedMal('Example Anime').until>h.now());
     assert.equal(h.api.cachedMal('Example Anime').reason,'rate-limit');
+    assert.equal(h.api.cachedMal('Example Anime').provider,'tenrai');
   });
 
   test('never submits unidentified series titles to the MAL service', () => {
@@ -852,7 +870,8 @@ describe('Episode learning metadata and MyAnimeList artwork', () => {
     // Assert
     assert.equal(enabled,true);
     assert.equal(requests.length,1);
-    assert.equal(url.origin,'https://api.jikan.moe');
+    assert.equal(url.origin,'https://api.tenrai.org');
+    assert.equal(url.pathname,'/v1/anime');
     assert.equal(url.searchParams.get('q'),'Example Anime');
     assert.deepEqual([...url.searchParams.keys()],['q','sfw','limit']);
     assert.equal(request.anonymous,true);
@@ -877,11 +896,12 @@ describe('Episode learning metadata and MyAnimeList artwork', () => {
     assert.equal(requests.length,0);
   });
 
-  test('discards undiagnosed legacy failures while retaining successful cached lookups', () => {
+  test('discards retired Jikan failures while retaining successful cached lookups', () => {
     // Arrange
     const h=createHarness({storage:sessionStore([session('a')])});
     const expires=h.now()+86400000;
-    h.storage.set('p1400.mal.v1.example anime',{until:expires,info:null});
+    h.storage.set('p1400.mal.v1.example anime',{until:expires,info:null,reason:'timeout'});
+    h.storage.set('p1400.mal.rate-limit-until',expires);
     h.storage.set('p1400.mal.v1.other anime',{until:expires,info:{id:20,title:'Other Anime'}});
     const requests=[];h.setMalRequest(o=>requests.push(o));
 
@@ -890,6 +910,7 @@ describe('Episode learning metadata and MyAnimeList artwork', () => {
 
     // Assert
     assert.equal(requests.length,1);
+    assert.equal(new URL(requests[0].url).origin,'https://api.tenrai.org');
     assert.equal(h.api.cachedMal('Example Anime'),null);
     assert.equal(h.api.cachedMal('Other Anime').info.id,20);
   });
