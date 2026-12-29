@@ -24,7 +24,7 @@ Immersion Tracker works alongside **Migaku**. Automatic tracking only starts whe
 - **Minimal video overlay** — an elapsed session timer with independent pause/resume, drag-to-reposition and a dedicated dashboard button (right-click also works).
 - **Configurable goal** — set a lifetime immersion target in hours (default: 1,400). Change the goal without resetting your history.
 - **Progress dashboard** — remaining time, completion percentage, daily and weekly totals, lifetime playback and study time, next milestone, seven-day activity chart and estimated completion date.
-- **Session history** — automatically capture the video title, source, session timestamps and recorded duration. BetterMelon sessions are grouped by anime by default, with cumulative playback and study totals. Repeat sessions for the same identifiable episode or YouTube video on the same day appear as one combined row. Switch to the date view, or add, edit and delete entries manually.
+- **Session history** — automatically capture the video title, source, session timestamps and recorded duration. BetterMelon sessions are grouped by anime and YouTube sessions by channel by default, with cumulative playback and study totals. Repeat sessions for the same identifiable episode or YouTube video on the same day appear as one combined row. Switch to the date view, or add, edit and delete entries manually.
 - **Anime cover and rating** — automatically look up MyAnimeList cover art, score, vote count, release year, status, genres, studios, episode count and duration (can be disabled) through [Tenrai](https://tenrai.org/), with a local cache and a BetterMelon episode thumbnail as fallback.
 - **Learning details** — capture BetterMelon episode difficulty, word counts, and speech statistics when exposed by the current watch page.
 - **Idle and background protection** — stop counting during inactive study pauses, hidden tabs, recognised YouTube advertisements and detected buffering. Best-effort coordination reduces double counting across tabs. Tracking pauses if another tab edits or deletes the current saved session.
@@ -41,6 +41,8 @@ Immersion Tracker works alongside **Migaku**. Automatic tracking only starts whe
 Migaku must already work on the relevant page. Immersion Tracker does not activate Migaku, provide subtitles, or determine the language being watched.
 
 BetterMelon titles are read from the episode card and player timeline when available. Previously recorded generic titles can be grouped with a subsequently identified anime when the saved BetterMelon series ID matches; this affects the history display only, not the stored entries or exports. If no match can be established, the entries are shown as unidentified anime.
+
+YouTube channel names and links are read from the active watch-page owner or matching Shorts renderer. The history shows separate channel groups, each with the number of tracked videos and per-day video rows. Earlier entries without a channel are matched only when the same video ID is identified in a recorded session or the currently open video. Otherwise they remain in **YouTube — unidentified channel**. No YouTube API or additional network requests are used; unusual or changed YouTube layouts may not expose the required owner metadata.
 
 ## Requirements
 
@@ -128,12 +130,12 @@ BetterMelon's episode card supplies the learning difficulty, word counts and spe
 
 ## Data and backups
 
-Session data and settings are stored using the userscript manager's storage. Recorded sessions include title, source, video URL, date, start/end timestamps, separate playback/study durations, and optional BetterMelon episode details. Optional MAL metadata is cached separately, not included in session backups.
+Session data and settings are stored using the userscript manager's storage. Recorded sessions include title, source, video URL, date, start/end timestamps, separate playback/study durations, optional BetterMelon episode details, and YouTube channel name/URL when available. Optional MAL metadata is cached separately, not included in session backups.
 
 From the dashboard:
 
 - **Export JSON** — save a backup of your sessions and current goal.
-- **Export CSV** — export session records for analysis in spreadsheets.
+- **Export CSV** — export session records for analysis in spreadsheets, including channel name and URL when captured.
 - **Import JSON** — restore or merge compatible backups, skipping existing session IDs. The currently configured goal is retained.
 - **Add entry / Edit / Delete** — correct records or log immersion manually. A merged daily row shows the sum of the matching records without rewriting them. Saving an edit to that row replaces those records with one combined entry; deleting it deletes all matching sessions after confirmation. Unchanged backups retain individual records.
 
@@ -162,7 +164,7 @@ node --check migaku-immersion-tracker.user.js
 node --test test.cjs
 ```
 
-Tests use Node's built-in test runner, independently arranged fixtures and explicit Arrange–Act–Assert sections. `test-fixture.cjs` contains the simulated DOM, clock, storage and request doubles; `test.cjs` contains named behavioural tests grouped by feature. Coverage includes timing, Migaku gating, video navigation, overlay interaction, settings, cross-tab conflicts, title/episode metadata, daily merging, and optional MAL lookup, matching, caching and error handling. They are synthetic regressions, not live browser or remote API compatibility tests.
+Tests use Node's built-in test runner, independently arranged fixtures and explicit Arrange–Act–Assert sections. `test-fixture.cjs` contains the simulated DOM, clock, storage and request doubles; `test.cjs` contains named behavioural tests grouped by feature. Coverage includes timing, Migaku gating, video navigation, overlay interaction, settings, cross-tab conflicts, title/episode metadata, daily merging, YouTube channel detection and grouping, and optional MAL lookup, matching, caching and error handling. They are synthetic regressions, not live browser or remote API compatibility tests.
 
 Before relying on a new version, test it on a supported video with Migaku enabled, independently pause/resume the counter, switch tabs, reload, enter/exit fullscreen, and check that your saved totals and backups are correct.
 

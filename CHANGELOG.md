@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.6 — 2026-12-29
+
+- Group YouTube history by detected channel, retaining separate videos and merged daily rows, channel links, and cumulative playback and study totals.
+- Capture owner metadata from the current video DOM, retry after page hydration, and avoid attributing stale owner metadata from a different video.
+- Match legacy channel-less sessions by exact video ID when available, retaining unidentified sessions otherwise.
+- Preserve channel metadata in combined-row edits and JSON/CSV exports and validate it on import.
+
 ## 1.3.5 — 2026-12-29
 
 - Expand the anime header with larger artwork, two-decimal MAL score, vote count, year, format, airing status, genres, studios, duration and catalogue episode totals when available.

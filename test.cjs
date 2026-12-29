@@ -3,7 +3,7 @@
 process.env.TZ = 'UTC';
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
-const { createHarness, session, sessionStore, attachEpisodeCard, plain,
+const { createHarness, session, sessionStore, attachEpisodeCard, attachYouTubeOwner, plain,
   WATCH_URL, YOUTUBE_URL, SETTINGS_KEY, ENTRY_PREFIX } = require('./test-fixture.cjs');
 
 describe('Immersion timing', () => {
@@ -565,10 +565,10 @@ describe('Anime titles and daily history', () => {
     const entries=historyExamples();
 
     // Act
-    const groups=h.api.animeGroups(entries);
+    const groups=h.api.historyGroups(entries);
 
     // Assert
-    assert.deepEqual(plain(groups.map(g=>g.label)),['Example Anime','Other Anime','Unidentified anime (789)','YouTube']);
+    assert.deepEqual(plain(groups.map(g=>g.label)),['Example Anime','Other Anime','Unidentified anime (789)','YouTube — unidentified channel']);
     assert.deepEqual(plain(groups[0].entries.map(x=>x.displayTitle)),['Episode 1','Episode 2','Episode 3']);
     assert.equal(entries[2].title,'bettermelon');
   });
@@ -731,6 +731,223 @@ describe('Anime titles and daily history', () => {
     // Assert
     assert.equal(merged.length,2);
     assert.equal(merged[0].rows.length,2);
+  });
+});
+
+describe('YouTube channel history', () => {
+  const japanese={name:'Japanese Vlogs',url:'https://www.youtube.com/@japanesevlogs'};
+  const walking={name:'Walking Tours',url:'https://www.youtube.com/@walkingtours'};
+  const video=(id,channel,extra={})=>session(id,{source:'YouTube',title:'Vlog '+id,
+    url:'https://www.youtube.com/watch?v='+id,youtubeChannel:channel,...extra});
+
+  test('captures the channel from the current watch container and includes it in backups', () => {
+    // Arrange
+    const h=createHarness({url:YOUTUBE_URL});
+    attachYouTubeOwner(h);
+
+    // Act
+    h.play();h.advance(5000);h.api.saveRecord(true);
+    const record=h.api.records()[0];
+
+    // Assert
+    assert.deepEqual(plain(record.youtube_channel),japanese);
+    assert.deepEqual(plain(h.api.portable(record).youtube_channel),japanese);
+  });
+
+  test('captures the owner after delayed page hydration', () => {
+    // Arrange
+    const h=createHarness({url:YOUTUBE_URL});
+    h.play();h.advance(1000);
+
+    // Act
+    attachYouTubeOwner(h);
+    h.advance(5000);h.api.saveRecord(true);
+
+    // Assert
+    assert.deepEqual(plain(h.api.records()[0].youtube_channel),japanese);
+  });
+
+  test('does not capture stale owner metadata from the previous SPA video', () => {
+    // Arrange
+    const h=createHarness({url:YOUTUBE_URL});
+    attachYouTubeOwner(h,{videoId:'previous',name:'Previous Channel',href:'/@previous'});
+
+    // Act
+    h.play();h.advance(5000);h.api.saveRecord(true);
+
+    // Assert
+    assert.equal(h.api.readYouTubeChannel(),null);
+    assert.equal(h.api.records()[0].youtube_channel,undefined);
+  });
+
+  test('captures an owner from the active matching Shorts renderer', () => {
+    // Arrange
+    const h=createHarness({url:'https://www.youtube.com/shorts/short123'});
+    attachYouTubeOwner(h,{shorts:true});
+
+    // Act
+    h.play();h.advance(5000);h.api.saveRecord(true);
+
+    // Assert
+    assert.deepEqual(plain(h.api.records()[0].youtube_channel),japanese);
+  });
+
+  test('groups by channel and keeps distinct videos and merged daily time', () => {
+    // Arrange
+    const entries=[
+      video('a',japanese),video('a2',japanese,{url:'https://www.youtube.com/watch?v=a'}),
+      video('b',japanese),video('c',walking),video('d',null)
+    ];
+    const h=createHarness({storage:sessionStore(entries)});
+
+    // Act
+    const groups=h.api.historyGroups(h.api.records());
+    const daily=h.api.mergeDailySessions(groups[0].entries);
+
+    // Assert
+    assert.deepEqual(plain(groups.map(g=>g.label)),['Japanese Vlogs','Walking Tours','YouTube — unidentified channel']);
+    assert.equal(groups[0].entries.length,3);
+    assert.equal(daily.length,2);
+    assert.equal(daily[0].playback_ms,120000);
+  });
+
+  test('matches old channel-less sessions using the exact video ID only', () => {
+    // Arrange
+    const entries=[video('a',japanese),video('b',null,{url:'https://m.youtube.com/watch?v=a'}),
+      video('c',null,{title:'Vlog a'})];
+    const h=createHarness({storage:sessionStore(entries)});
+    const before=JSON.stringify(h.api.records());
+
+    // Act
+    const groups=h.api.historyGroups(h.api.records());
+
+    // Assert
+    assert.equal(groups.length,2);
+    assert.equal(groups[0].entries.length,2);
+    assert.equal(groups[1].label,'YouTube — unidentified channel');
+    assert.equal(JSON.stringify(h.api.records()),before);
+  });
+
+  test('separates different channel URLs with the same display name', () => {
+    // Arrange
+    const entries=[video('a',japanese),video('b',{...walking,name:japanese.name})];
+    const h=createHarness();
+
+    // Act
+    const groups=h.api.historyGroups(entries);
+
+    // Assert
+    assert.equal(groups.length,2);
+    assert.notEqual(groups[0].key,groups[1].key);
+  });
+
+  test('does not guess a channel when stored video associations conflict', () => {
+    // Arrange
+    const entries=[video('a',japanese),video('b',walking,{url:'https://www.youtube.com/watch?v=a'}),
+      video('c',null,{url:'https://www.youtube.com/watch?v=a'})];
+    const h=createHarness();
+
+    // Act
+    const groups=h.api.historyGroups(entries);
+
+    // Assert
+    assert.equal(groups.length,3);
+    assert.equal(groups[2].label,'YouTube — unidentified channel');
+  });
+
+  test('normalises handles and rejects unsafe imported channel links', () => {
+    // Arrange
+    const h=createHarness();
+    const external={name:'Not YouTube',url:'https://evil.example/@walkingtours'};
+    const nonChannel={name:'Video',url:'https://www.youtube.com/watch?v=other'};
+
+    // Act
+    const normalized=h.api.cleanYouTubeChannel({name:japanese.name,url:'https://m.youtube.com/@JapaneseVlogs?feature=shared'});
+    const rejected=h.api.cleanYouTubeChannel(external);
+    const rejectedVideo=h.api.cleanYouTubeChannel(nonChannel);
+
+    // Assert
+    assert.deepEqual(plain(normalized),japanese);
+    assert.equal(rejected,null);
+    assert.equal(rejectedVideo,null);
+  });
+
+  test('shows the actual channel and count of tracked videos in the dashboard', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([video('a',japanese),video('b',japanese)])});
+
+    // Act
+    h.api.openDashboard();
+    const header=h.field('history').children[0].children[0];
+    const groupMeta=header.children[1].children[1];
+
+    // Assert
+    assert.equal(header.children[0].children[0].textContent,japanese.name);
+    assert.equal(groupMeta.textContent,'YouTube · 2 videos tracked');
+    assert.equal(groupMeta.children[1].href,japanese.url);
+  });
+
+  test('matches a revisited video with an old entry without changing the recorded time', () => {
+    // Arrange
+    const h=createHarness({url:YOUTUBE_URL,storage:sessionStore([video('a',null,{url:YOUTUBE_URL})])});
+    attachYouTubeOwner(h);
+    const before=JSON.stringify(h.api.records());
+
+    // Act
+    h.api.openDashboard();
+
+    // Assert
+    assert.equal(h.field('history').children[0].children[0].children[0].children[0].textContent,japanese.name);
+    assert.equal(JSON.stringify(h.api.records()),before);
+  });
+
+  test('preserves channel metadata when editing a combined daily row', () => {
+    // Arrange
+    const entries=[video('first',null),video('second',japanese,{url:'https://www.youtube.com/watch?v=first',
+      start:'2026-12-29T09:05:00Z',end:'2026-12-29T09:06:00Z'})];
+    const h=createHarness({storage:sessionStore(entries)});
+    h.api.openDashboard();
+    const row=h.field('history').children[0].children[1].children[0];
+
+    // Act
+    row.children[3].children[3].onclick();
+    h.field('edit-play').value=3;
+    h.field('entry-form').onsubmit({preventDefault(){}});
+
+    // Assert
+    assert.equal(h.api.records().length,1);
+    assert.equal(h.api.records()[0].playback_ms,180000);
+    assert.deepEqual(plain(h.api.records()[0].youtube_channel),japanese);
+  });
+
+  test('imports valid channel metadata and ignores an invalid external channel URL', async () => {
+    // Arrange
+    const h=createHarness();
+    const valid=h.api.portable(video('valid',japanese));
+    const invalid={...h.api.portable(video('invalid',null)),youtube_channel:{name:'Bad',url:'https://evil.example/channel'}};
+    const data=JSON.stringify({schema_version:1,entries:[valid,invalid]});
+    h.field('import-file').files=[{size:data.length,text:async()=>data}];
+
+    // Act
+    await h.field('import-file').onchange();
+
+    // Assert
+    assert.equal(h.api.records().length,2);
+    assert.deepEqual(plain(h.api.records().find(e=>e.id==='valid').youtube_channel),japanese);
+    assert.equal(h.api.records().find(e=>e.id==='invalid').youtube_channel,undefined);
+  });
+
+  test('exports channel name and URL in CSV', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([video('a',japanese)])});
+
+    // Act
+    h.field('csv').onclick();
+    const csv=h.api.getDownload().data;
+
+    // Assert
+    assert.match(csv,/channel_name,channel_url/);
+    assert.ok(csv.includes('"Japanese Vlogs","https://www.youtube.com/@japanesevlogs"'));
   });
 });
 

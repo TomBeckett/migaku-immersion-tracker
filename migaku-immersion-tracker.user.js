@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Immersion Tracker
 // @namespace    migaku-export
-// @version      1.3.5
+// @version      1.3.6
 // @homepageURL  https://github.com/TomBeckett/migaku-immersion-tracker
 // @supportURL   https://github.com/TomBeckett/migaku-immersion-tracker/issues
 // @updateURL    https://raw.githubusercontent.com/TomBeckett/migaku-immersion-tracker/main/migaku-immersion-tracker.user.js
@@ -45,7 +45,7 @@
 
   function start() {
   // Sessions stay in userscript storage. Optional MAL lookups send only a series title to Tenrai.
-  const VERSION = '1.3.5';
+  const VERSION = '1.3.6';
   const APP_NAME = 'Immersion Tracker';
   const DEFAULT_GOAL_HOURS = 1400;
   const MAX_GOAL_HOURS = 100000;
@@ -152,6 +152,60 @@
     const text = shortText(String(value ?? '')).replace(/,/g,'');
     return /^\d+(?:\.\d+)?$/.test(text) ? text : '';
   }
+  function youtubeVideoId(raw) {
+    try {
+      const u=new URL(raw);
+      if(u.protocol!=='https:'||!['youtube.com','www.youtube.com','m.youtube.com'].includes(u.hostname)||
+        u.port||u.username||u.password)return '';
+      const id=u.pathname==='/watch'?u.searchParams.get('v'):u.pathname.match(/^\/(?:shorts|live)\/([^/]+)\/?$/)?.[1];
+      return /^[A-Za-z0-9_-]{1,100}$/.test(id||'')?id:'';
+    }catch{return '';}
+  }
+  function cleanYouTubeChannel(raw) {
+    if(!raw||typeof raw!=='object')return null;
+    const name=shortText(raw.name,160);
+    if(!name||isGenericTitle(name))return null;
+    try{
+      const u=new URL(raw.url,'https://www.youtube.com');
+      if(u.protocol!=='https:'||!['youtube.com','www.youtube.com','m.youtube.com'].includes(u.hostname)||
+        u.port||u.username||u.password)return null;
+      const parts=u.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+      let path='';
+      if(parts.length===1 && /^@[\p{L}\p{N}\p{M}_.-]{1,100}$/u.test(parts[0])){
+        path='/@'+encodeURIComponent(parts[0].slice(1).normalize('NFC').toLowerCase());
+      }else if(parts.length===2 && parts[0]==='channel' && /^UC[A-Za-z0-9_-]{22}$/.test(parts[1])){
+        path='/channel/'+parts[1]; // channel IDs are case-sensitive
+      }else if(parts.length===2 && ['c','user'].includes(parts[0]) && /^[\p{L}\p{N}\p{M}_.-]{1,100}$/u.test(parts[1])){
+        path='/'+parts[0]+'/'+encodeURIComponent(parts[1]);
+      }
+      return path?{name,url:'https://www.youtube.com'+path}:null;
+    }catch{return null;}
+  }
+  function youtubeChannelFor(e) {
+    return e?.source==='YouTube'&&youtubeVideoId(e.url)?cleanYouTubeChannel(e.youtube_channel):null;
+  }
+  function readYouTubeChannel() {
+    if(source!=='YouTube'||!routeAllowed())return null;
+    const id=youtubeVideoId(sourceURL());
+    if(!id)return null;
+    // SPA navigation can keep the previous owner in the DOM. Read only from
+    // a player/watch container explicitly identifying the current video.
+    const shorts=location.pathname.startsWith('/shorts/');
+    const roots=document.querySelectorAll(shorts?'ytd-reel-video-renderer[is-active], ytm-reel-item-renderer[is-active]':
+      'ytd-watch-flexy, ytm-watch, ytm-watch-page');
+    for(const root of roots){
+      const rootId=root.getAttribute('video-id')||root.getAttribute('data-video-id');
+      if(rootId!==id||root.hidden)continue;
+      const selectors=shorts?
+        'ytd-reel-player-header-renderer #channel-name a[href], #channel-name a[href], #channel-info a[href], yt-reel-channel-bar-view-model a[href]':
+        'ytd-watch-metadata #owner #channel-name a[href], ytd-video-owner-renderer #channel-name a[href], ytm-slim-owner-renderer a[href], ytm-video-owner-renderer a[href]';
+      for(const a of root.querySelectorAll(selectors)){
+        const channel=cleanYouTubeChannel({name:a.textContent,url:a.getAttribute('href')});
+        if(channel)return channel;
+      }
+    }
+    return null;
+  }
   function betterMelonPoster(raw, base='https://bettermelon.ru') {
     // Keep only BetterMelon's already-published Kitsu episode-thumbnail image
     // URLs. Do not render arbitrary image links found in imported backups.
@@ -217,7 +271,7 @@
   }
 
   function recordFingerprint(e) {
-    return e ? JSON.stringify([e.id,e.title,e.source,e.url,e.day,e.started_at,e.ended_at,e.playback_ms,e.study_ms,e.episode_info || null]) : null;
+    return e ? JSON.stringify([e.id,e.title,e.source,e.url,e.day,e.started_at,e.ended_at,e.playback_ms,e.study_ms,e.episode_info || null,e.youtube_channel || null]) : null;
   }
   function checkRecordConflict() {
     if (!record || recordCheckpoint === null) return false;
@@ -275,7 +329,7 @@
   let previousKind = null, stateLabel = 'Ready', lastPosition = NaN, lastProgressAt = Date.now();
   let wasPaused = true, previousSrc = '', previousTitle = '';
   let observedDocs = new WeakSet();
-  let dashboardOpen = false, historyDirty = true, dashUpdateAt = 0, lastEpisodeInfoAt = 0;
+  let dashboardOpen = false, historyDirty = true, dashUpdateAt = 0, lastEpisodeInfoAt = 0, lastYouTubeInfoAt = 0;
   let mediaListenerAbort = null;
   let playerScan = { videos: 0, frames: 0, inaccessibleFrames: 0, shadowRoots: 0 };
   const shadowCache = new WeakMap();
@@ -288,7 +342,9 @@
     };
     const info = readBetterMelonDetails(record.title);
     if(info) record.episode_info=info;
-    lastEpisodeInfoAt=now;
+    const channel=readYouTubeChannel();
+    if(channel)record.youtube_channel=channel;
+    lastEpisodeInfoAt=lastYouTubeInfoAt=now;
     recordCheckpoint = null; recordConflict = false; dirty = false; historyDirty = true;
   }
   function finishSession() {
@@ -560,6 +616,11 @@
         lastCounted = now;
       }
       previousKind = kind;
+      if (kind && record && source==='YouTube' && !youtubeChannelFor(record) && now-lastYouTubeInfoAt>=2500) {
+        lastYouTubeInfoAt=now;
+        const channel=readYouTubeChannel();
+        if(channel&&record.url===currentRoute){record.youtube_channel=channel;dirty=true;historyDirty=true;}
+      }
       if (kind && record && source==='BetterMelon' && now-lastEpisodeInfoAt>=5000) {
         lastEpisodeInfoAt=now;
         const info=readBetterMelonDetails(currentTitle);
@@ -753,7 +814,7 @@
             <div class="msg" id="edit-error" role="status"></div>
           </form>
         </div>
-        <div class="row between" style="margin:10px 0"><label class="muted" for="history-mode">Group sessions</label><select id="history-mode"><option value="anime">By anime / source</option><option value="date">By date</option></select></div>
+        <div class="row between" style="margin:10px 0"><label class="muted" for="history-mode">Group sessions</label><select id="history-mode"><option value="anime">By anime / channel</option><option value="date">By date</option></select></div>
         <div id="history"></div><button class="btn" id="more" hidden>Show more</button>
       </div>
       <div class="section"><details><summary>Settings</summary>
@@ -1056,7 +1117,7 @@
     if(settings.malMetadata===true&&now>=malRefreshAt&&document.visibilityState==='visible'){
       malRefreshAt=Infinity;historyDirty=true;
     }
-    const signature=entries.map(e=>e.id+':'+Math.floor(total(e)/1000)+':'+e.title+':'+e.day+':'+e.playback_ms+':'+JSON.stringify(e.episode_info||null)).join('|')+'#'+historyMode+'#'+historyLimit+'#'+settings.malMetadata;
+    const signature=entries.map(e=>e.id+':'+Math.floor(total(e)/1000)+':'+e.title+':'+e.day+':'+e.playback_ms+':'+JSON.stringify(e.episode_info||null)+':'+JSON.stringify(e.youtube_channel||null)).join('|')+'#'+historyMode+'#'+historyLimit+'#'+settings.malMetadata;
     if(($('editor').hidden && !($('history').contains(shadow.activeElement))) && (historyDirty||signature!==lastHistorySignature) && (historyDirty||now-(updateDashboard.lastHistoryAt||0)>=5000)){
       renderHistory(entries);historyDirty=false;lastHistorySignature=signature;updateDashboard.lastHistoryAt=now;
     }
@@ -1074,7 +1135,7 @@
       return { id: match[1], episode: /^\d+(?:\.\d+)?$/.test(match[2] || '') ? match[2] : '' };
     } catch { return null; }
   }
-  function animeGroups(entries) {
+  function historyGroups(entries, liveChannel=null) {
     // A series ID links legacy generic titles to a positively identified anime
     // watched later. This is display-only; saved entries and exports are untouched.
     const known = new Map(), conflicts = new Set();
@@ -1085,6 +1146,16 @@
       if (known.has(route.id) && known.get(route.id).toLowerCase() !== parsed.anime.toLowerCase()) conflicts.add(route.id);
       else known.set(route.id, parsed.anime);
     }
+    // Legacy YouTube entries can only inherit channel information from a
+    // positively identified instance of the same video, never from its title.
+    const byVideo=new Map(), channelConflicts=new Set();
+    function remember(id,channel){
+      if(!id||!channel)return;
+      if(byVideo.has(id)&&byVideo.get(id).url!==channel.url)channelConflicts.add(id);
+      else if(!byVideo.has(id))byVideo.set(id,channel);
+    }
+    for(const e of entries)remember(youtubeVideoId(e.url),youtubeChannelFor(e));
+    if(liveChannel)remember(liveChannel.videoId,liveChannel.channel);
     const groups = new Map();
     for (const e of entries) {
       let label = e.source || 'Other', key = 'source:' + label, displayTitle = e.title;
@@ -1097,7 +1168,14 @@
         const episode = parsed?.episode || route?.episode;
         if (episode && (parsed || isGenericTitle(e.title))) displayTitle = 'Episode ' + episode;
       }
-      if (!groups.has(key)) groups.set(key, { key, label, entries: [] });
+      let channel=null;
+      if(e.source==='YouTube'){
+        const id=youtubeVideoId(e.url);
+        channel=youtubeChannelFor(e)||(!channelConflicts.has(id)?byVideo.get(id):null);
+        label=channel?.name||'YouTube — unidentified channel';
+        key=channel?'channel:'+channel.url:'source:youtube-unknown';
+      }
+      if (!groups.has(key)) groups.set(key, { key, label, entries: [], ...(channel?{channel}:{}) });
       groups.get(key).entries.push({ e, displayTitle });
     }
     return [...groups.values()];
@@ -1325,7 +1403,8 @@
     const head=make('div','entry-head');
     head.append(make('div','entry-title',displayTitle),make('span','entry-time',duration(total(e))));
     const time=x=>new Date(x).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
-    const meta=make('div','entry-meta',e.source+' · '+(showDate?dayDate(e.day).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'})+' · ':'')+time(e.started_at)+'–'+time(e.ended_at)+(record?.id===e.id?' · Current session':''));
+    const channel=youtubeChannelFor(e);
+    const meta=make('div','entry-meta',e.source+(channel?' · '+channel.name:'')+' · '+(showDate?dayDate(e.day).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'})+' · ':'')+time(e.started_at)+'–'+time(e.ended_at)+(record?.id===e.id?' · Current session':''));
     if(e.url)meta.title=e.url;
     const info=episodeInfoFor(e);
     const metrics=episodeMetrics(info,true);
@@ -1356,13 +1435,8 @@
       return 'entry:'+e.id; // Unknown titles must not be combined by guesswork.
     }
     if(e.source==='YouTube'){
-      try{
-        const u=new URL(e.url);
-        if(/(^|\.)youtube\.com$/i.test(u.hostname)){
-          const id=u.pathname==='/watch'?u.searchParams.get('v'):u.pathname.match(/^\/(?:shorts|live)\/([^/]+)/)?.[1];
-          if(id)return 'yt:'+id;
-        }
-      }catch{}
+      const id=youtubeVideoId(e.url);
+      if(id)return 'yt:'+id;
     }
     return 'entry:'+e.id;
   }
@@ -1428,13 +1502,24 @@
       $('more').textContent='Show more entries';
       return;
     }
-    const groups=animeGroups(entries), live=liveEpisodeDetails();
+    const currentChannel=readYouTubeChannel();
+    const groups=historyGroups(entries,currentChannel?{videoId:youtubeVideoId(sourceURL()),channel:currentChannel}:null), live=liveEpisodeDetails();
     for(const [i,group] of groups.slice(0,historyLimit).entries()){
       const details=make('details','anime-group'), summary=make('summary',''), head=make('span','group-head');
       const play=group.entries.reduce((n,{e})=>n+e.playback_ms,0), study=group.entries.reduce((n,{e})=>n+e.study_ms,0);
       head.append(make('span','entry-title',group.label),make('span','entry-time',duration(play+study)));
       const meta=make('div','group-summary');
       meta.append(make('div','entry-meta',group.entries.length+' '+(group.entries.length===1?'session':'sessions')));
+      if(group.key.startsWith('channel:')||group.key==='source:youtube-unknown'){
+        const videos=new Set(group.entries.map(({e})=>youtubeVideoId(e.url)).filter(Boolean)).size;
+        const channelMeta=make('div','entry-meta','YouTube'+(videos?' · '+videos+' '+(videos===1?'video':'videos')+' tracked':''));
+        if(group.channel){
+          const link=make('a','mal-link','View channel ↗');link.href=group.channel.url;link.target='_blank';link.rel='noopener noreferrer';
+          link.onclick=e=>e.stopPropagation();
+          channelMeta.append(make('span','',' · '),link);
+        }
+        meta.append(channelMeta);
+      }
       const overview=groupOverview(group,live);if(overview)meta.append(overview);
       const mix=make('div','mix'), p=make('div','play'), q=make('div','study');
       p.style.width=100*play/(play+study||1)+'%';q.style.width=100*study/(play+study||1)+'%';mix.append(p,q);
@@ -1491,6 +1576,8 @@
       playback_ms:items.reduce((n,e)=>n+e.playback_ms,0),study_ms:items.reduce((n,e)=>n+e.study_ms,0)};
     const info=items.map(episodeInfoFor).find(Boolean);
     if(info)aggregate.episode_info=info;
+    const channels=[...new Map(items.map(youtubeChannelFor).filter(Boolean).map(x=>[x.url,x])).values()];
+    if(channels.length===1)aggregate.youtube_channel=channels[0];
     editGroup={items,aggregate};populateEditor(aggregate);
     $('editor-title').textContent='Edit combined daily entry';
   }
@@ -1543,6 +1630,8 @@
     const updated={id:prior?.id||makeId(),title,source:prior?.source||'Manual',url:prior?.url||'',day:date,started_at,
       ended_at:sameStart&&unchangedDuration?prior.ended_at:new Date(new Date(started_at).getTime()+playback_ms+study_ms).toISOString(),playback_ms,study_ms};
     if(prior?.episode_info && prior.title===title)updated.episode_info=prior.episode_info;
+    const channel=youtubeChannelFor(prior);
+    if(channel)updated.youtube_channel=channel;
     GM_setValue(PREFIX+updated.id,updated);
     if(editGroup)for(const item of editGroup.items)if(item.id!==updated.id)GM_deleteValue(PREFIX+item.id);
     if(record?.id===updated.id){record={...updated};recordCheckpoint=recordFingerprint(updated);dirty=false;lastSave=Date.now();}
@@ -1550,8 +1639,8 @@
   };
   function portable(e){
     const playback_seconds=Math.round(e.playback_ms/1000*1000)/1000,study_seconds=Math.round(e.study_ms/1000*1000)/1000;
-    const info=episodeInfoFor(e);
-    return {id:e.id,title:e.title,source:e.source,url:e.url,day:e.day,started_at:e.started_at,ended_at:e.ended_at,playback_seconds,study_seconds,total_seconds:Math.round((playback_seconds+study_seconds)*1000)/1000,...(info?{episode_info:info}:{})};
+    const info=episodeInfoFor(e),channel=youtubeChannelFor(e);
+    return {id:e.id,title:e.title,source:e.source,url:e.url,day:e.day,started_at:e.started_at,ended_at:e.ended_at,playback_seconds,study_seconds,total_seconds:Math.round((playback_seconds+study_seconds)*1000)/1000,...(info?{episode_info:info}:{}),...(channel?{youtube_channel:channel}:{})};
   }
   function download(name, data, type){
     const url=URL.createObjectURL(new Blob([data],{type}));
@@ -1569,8 +1658,8 @@
   }
   $('csv').onclick=()=>{
     saveRecord(true);
-    const columns=['id','title','source','url','day','started_at','ended_at','playback_seconds','study_seconds','total_seconds'];
-    const lines=[columns.join(','),...records().map(portable).map(e=>columns.map(k=>csvCell(e[k])).join(','))];
+    const columns=['id','title','source','url','day','started_at','ended_at','playback_seconds','study_seconds','total_seconds','channel_name','channel_url'];
+    const lines=[columns.join(','),...records().map(portable).map(e=>columns.map(k=>csvCell(k==='channel_name'?e.youtube_channel?.name:k==='channel_url'?e.youtube_channel?.url:e[k])).join(','))];
     download('immersion-tracker-'+dayKey()+'.csv','\uFEFF'+lines.join('\r\n'),'text/csv;charset=utf-8');
   };
   $('import').onclick=()=>$('import-file').click();
@@ -1598,6 +1687,8 @@
           started_at:start.toISOString(),ended_at:end.toISOString(),playback_ms:Math.round(play*1000),study_ms:Math.round(study*1000)};
         const info=episodeInfoFor({...imported,episode_info:e.episode_info});
         if(info)imported.episode_info=info;
+        const channel=youtubeChannelFor({...imported,youtube_channel:e.youtube_channel});
+        if(channel)imported.youtube_channel=channel;
         staged.push(imported);
       }
       for(const e of staged){GM_setValue(PREFIX+e.id,e);added++;}

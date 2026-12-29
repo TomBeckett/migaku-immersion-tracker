@@ -24,7 +24,7 @@ function instrumentScript() {
     .replace(tickMarker, `globalThis.testApi = {
       tick, toggleTracking, records, saveRecord, openDashboard, finishSession,
       releaseLease, clock, duration, portable, updateDashboard, goalHours,
-      titleFor, animeGroups, renderHistory, mergeDailySessions, readBetterMelonDetails, episodeInfoFor,
+      titleFor, historyGroups, readYouTubeChannel, youtubeChannelFor, cleanYouTubeChannel, renderHistory, mergeDailySessions, readBetterMelonDetails, episodeInfoFor,
       matchMalAnime, cleanMalInfo, requestMal, cachedMal, openEditor,
       getField: $, getDownload: () => globalThis.testDownload,
       get state() {
@@ -231,10 +231,10 @@ function createHarness({
 function session(id, {
   title = 'Example Anime - Episode 1', source = 'BetterMelon', url = WATCH_URL,
   day = '2026-12-29', start = day+'T09:00:00Z', end = day+'T09:05:00Z',
-  playbackMs = 60000, studyMs = 0, episodeInfo
+  playbackMs = 60000, studyMs = 0, episodeInfo, youtubeChannel
 } = {}) {
   return { id, title, source, url, day, started_at:start, ended_at:end,
-    playback_ms:playbackMs, study_ms:studyMs, ...(episodeInfo ? {episode_info:episodeInfo} : {}) };
+    playback_ms:playbackMs, study_ms:studyMs, ...(episodeInfo ? {episode_info:episodeInfo} : {}), ...(youtubeChannel ? {youtube_channel:youtubeChannel} : {}) };
 }
 function sessionStore(entries, settings) {
   return new Map([
@@ -273,5 +273,19 @@ function attachEpisodeCard(harness, {
     ? (poster ? {getAttribute:() => thumbnail} : null) : baseOne(q);
 }
 
+// Watch/Shorts DOM double exposing the active video ID and its owner link.
+function attachYouTubeOwner(harness, {
+  videoId=harness.location.searchParams.get('v')||harness.location.pathname.split('/').at(-1),
+  name='Japanese Vlogs', href='/@JapaneseVlogs', shorts=false
+}={}) {
+  const {document}=harness;
+  const baseAll=document.querySelectorAll;
+  const root={
+    getAttribute:key=>key==='video-id'?videoId:null,
+    querySelectorAll:()=>[{textContent:name,getAttribute:key=>key==='href'?href:null}]
+  };
+  document.querySelectorAll=q=>q===(shorts?'ytd-reel-video-renderer[is-active], ytm-reel-item-renderer[is-active]':
+    'ytd-watch-flexy, ytm-watch, ytm-watch-page')?[root]:baseAll(q);
+}
 const plain = value => JSON.parse(JSON.stringify(value));
-module.exports = { createHarness, session, sessionStore, attachEpisodeCard, plain, WATCH_URL, YOUTUBE_URL, SETTINGS_KEY, ENTRY_PREFIX };
+module.exports = { createHarness, session, sessionStore, attachEpisodeCard, attachYouTubeOwner, plain, WATCH_URL, YOUTUBE_URL, SETTINGS_KEY, ENTRY_PREFIX };
