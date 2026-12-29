@@ -1,0 +1,1081 @@
+// ==UserScript==
+// @name         Immersion Tracker
+// @namespace    migaku-export
+// @version      1.3.0
+// @homepageURL  https://github.com/TomBeckett/migaku-immersion-tracker
+// @supportURL   https://github.com/TomBeckett/migaku-immersion-tracker/issues
+// @updateURL    https://raw.githubusercontent.com/TomBeckett/migaku-immersion-tracker/main/migaku-immersion-tracker.user.js
+// @downloadURL  https://raw.githubusercontent.com/TomBeckett/migaku-immersion-tracker/main/migaku-immersion-tracker.user.js
+// @license      MIT
+// @description  Automatic immersion tracking, session history and configurable hour goals for video pages with active Migaku controls.
+// @match        https://bettermelon.ru/*
+// @match        https://*.bettermelon.ru/*
+// @match        https://youtube.com/*
+// @match        https://www.youtube.com/*
+// @match        https://m.youtube.com/*
+// @run-at       document-start
+// @inject-into  content
+// @noframes
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_listValues
+// @grant        GM_registerMenuCommand
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  // Install the overlay-only event gate before the site's player listeners.
+  // The main UI still initializes after the DOM is available. Window capture
+  // matters because a document-capture player handler runs before a button's
+  // normal click handler, even when the button stops bubbling.
+  let handleCounterInput = null;
+  const inputEvents = [
+    'pointerdown','pointermove','pointerup','pointercancel',
+    'mousedown','mousemove','mouseup','click','dblclick','auxclick','contextmenu',
+    'touchstart','touchmove','touchend','touchcancel','dragstart','wheel',
+    'keydown','keyup','keypress'
+  ];
+  for (const type of inputEvents) {
+    window.addEventListener(type, event => handleCounterInput?.(event), {capture:true, passive:false});
+  }
+
+  function start() {
+  // All data stays in Violentmonkey storage; no network requests or external dependencies.
+  const VERSION = '1.3.0';
+  const APP_NAME = 'Immersion Tracker';
+  const DEFAULT_GOAL_HOURS = 1400;
+  const MAX_GOAL_HOURS = 100000;
+  const HOUR_MS = 3600000;
+  // Keep the legacy namespace/storage keys: an edit of an existing installation
+  // must not invalidate its saved immersion history or display preferences.
+  const PREFIX = 'p1400.entry.';
+  const SETTINGS = 'p1400.settings.v1';
+  const LEASE = 'p1400.lease.v1';
+  const POSITION = 'p1400.position.v1';
+  const SAVE_INTERVAL = 5000;
+  const SESSION_GAP = 20 * 60 * 1000;
+  const DEFAULTS = { studyIdleMinutes: 5, goalHours: DEFAULT_GOAL_HOURS };
+  const TAB = makeId();
+  const source = /(^|\.)youtube\.com$/i.test(location.hostname) ? 'YouTube' : 'BetterMelon';
+  let settings = { ...DEFAULTS, ...GM_getValue(SETTINGS, {}) };
+
+  function validGoalHours(value) {
+    const hours = Number(value);
+    return Number.isSafeInteger(hours) && hours >= 1 && hours <= MAX_GOAL_HOURS;
+  }
+  function goalHours() {
+    return validGoalHours(settings.goalHours) ? Number(settings.goalHours) : DEFAULT_GOAL_HOURS;
+  }
+  function persistSettings(patch) {
+    settings = { ...DEFAULTS, ...GM_getValue(SETTINGS, {}), ...patch };
+    GM_setValue(SETTINGS, settings);
+  }
+
+  function makeId() {
+    return globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+  }
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const pad = n => String(n).padStart(2, '0');
+  function clock(ms) {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    return [Math.floor(s / 3600).toLocaleString('en-GB', { minimumIntegerDigits: 2, useGrouping: false }), pad(Math.floor(s / 60) % 60), pad(s % 60)].join(':');
+  }
+  function duration(ms) {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    return s >= 3600 ? Math.floor(s / 3600).toLocaleString('en-GB') + 'h ' + pad(Math.floor(s / 60) % 60) + 'm'
+      : s >= 60 ? Math.floor(s / 60) + 'm ' + pad(s % 60) + 's' : s + 's';
+  }
+  function dayKey(d = new Date()) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function dayDate(key) { return new Date(key + 'T00:00:00'); }
+  function dayAgo(n) { const d = new Date(); d.setDate(d.getDate() - n); return dayKey(d); }
+  function total(e) { return e.playback_ms + e.study_ms; }
+  function sum(entries) { return entries.reduce((acc, e) => acc + total(e), 0); }
+  function sourceURL() {
+    const u = new URL(location.href);
+    // Keep useful episode/video identifiers but omit tracking and session parameters.
+    const keep = source === 'YouTube' ? ['v'] : ['id','episode','ep','season','video','anime','series','e','s','episode_id','anime_id','watch','slug'];
+    const out = new URL(u.origin + u.pathname);
+    for (const k of keep) if (u.searchParams.has(k)) out.searchParams.set(k, u.searchParams.get(k));
+    if (source === 'BetterMelon' && /^#\/[a-z0-9/_-]+$/i.test(u.hash)) out.hash = u.hash;
+    return out.href;
+  }
+  function routeAllowed() {
+    return source === 'BetterMelon' ? /^\/watch(?:\/|$)/i.test(location.pathname) : (location.pathname === '/watch' && new URLSearchParams(location.search).has('v')) || /^\/(shorts|live)\//.test(location.pathname);
+  }
+  function titleFor() {
+    if (source === 'YouTube') {
+      const title = document.querySelector('ytd-watch-metadata h1 yt-formatted-string, ytd-watch-metadata h1, #title h1, h1.ytd-watch-metadata, yt-formatted-string.ytd-video-primary-info-renderer')?.textContent?.trim();
+      if (title) return title.slice(0, 240);
+    }
+    const title = document.title.trim().replace(/\s*[-|–—]\s*(YouTube|BetterMelon)\s*$/i, '');
+    if (source === 'BetterMelon' && isGenericTitle(title)) {
+      const candidate = document.querySelector('h1, [itemprop="name"]')?.textContent?.trim();
+      if (candidate) return candidate.slice(0,240);
+    }
+    return (title || source + ' video').slice(0, 240);
+  }
+  function isGenericTitle(title) { return !title || /^(YouTube|BetterMelon|YouTube video|BetterMelon video)$/i.test(title); }
+  function recordFingerprint(e) {
+    return e ? JSON.stringify([e.id,e.title,e.source,e.url,e.day,e.started_at,e.ended_at,e.playback_ms,e.study_ms]) : null;
+  }
+  function checkRecordConflict() {
+    if (!record || recordCheckpoint === null) return false;
+    const persisted = GM_getValue(PREFIX + record.id, null);
+    if (recordFingerprint(persisted) === recordCheckpoint) return false;
+    // Another tab edited or removed the record. Do not restore stale data.
+    record = null; recordCheckpoint = null; dirty = false; previousKind = null;
+    lastCounted = 0; lastFinishedMs = 0; manuallyPaused = true;
+    historyDirty = true; recordConflict = true; releaseLease();
+    return true;
+  }
+  function records() {
+    checkRecordConflict();
+    const out = [];
+    for (const k of GM_listValues()) {
+      if (!k.startsWith(PREFIX)) continue;
+      const e = GM_getValue(k, null);
+      if (e && Number.isFinite(e.playback_ms) && Number.isFinite(e.study_ms) && e.playback_ms >= 0 && e.study_ms >= 0 && total(e) > 0) out.push(e);
+    }
+    // Include the latest in-memory seconds before the next checkpoint.
+    if (record && total(record) > 0) {
+      const i = out.findIndex(e => e.id === record.id);
+      if (i >= 0) out[i] = { ...record }; else out.push({ ...record });
+    }
+    return out.sort((a, b) => b.started_at.localeCompare(a.started_at));
+  }
+  function saveRecord(force = false) {
+    if (!record || checkRecordConflict() || total(record) <= 0 || (!dirty && !force)) return;
+    GM_setValue(PREFIX + record.id, { ...record });
+    recordCheckpoint = recordFingerprint(record);
+    dirty = false;
+    lastSave = Date.now();
+  }
+  function releaseLease() {
+    if (GM_getValue(LEASE, null)?.tab === TAB) GM_deleteValue(LEASE);
+  }
+  function acquireLease(now) {
+    // Best-effort cross-tab coordination; only one visible player normally records.
+    const current = GM_getValue(LEASE, null);
+    if (current && current.tab !== TAB && current.until > now) return false;
+    if (!current || current.tab !== TAB || current.until < now + 1800) {
+      GM_setValue(LEASE, { tab: TAB, until: now + 3500 });
+    }
+    return GM_getValue(LEASE, null)?.tab === TAB;
+  }
+
+  // Media/session state. Tracking uses elapsed wall time, not video timestamps:
+  // a replay counts again, and 2x playback counts only actual time spent watching.
+  let record = null, dirty = false, lastSave = 0, recordCheckpoint = null, recordConflict = false;
+  let media = null, mediaDoc = document, currentRoute = sourceURL();
+  let manuallyPaused = false;
+  let migakuStatus = { active: false, reason: 'Waiting for Migaku' };
+  let idlePaused = false, lastFinishedMs = 0;
+  let armed = false, lastActivity = Date.now(), lastCounted = 0, lastTick = Date.now();
+  let previousKind = null, stateLabel = 'Ready', lastPosition = NaN, lastProgressAt = Date.now();
+  let wasPaused = true, previousSrc = '', previousTitle = '';
+  let observedDocs = new WeakSet();
+  let dashboardOpen = false, historyDirty = true, dashUpdateAt = 0;
+  let mediaListenerAbort = null;
+  let playerScan = { videos: 0, frames: 0, inaccessibleFrames: 0, shadowRoots: 0 };
+  const shadowCache = new WeakMap();
+
+  function newRecord(now) {
+    record = {
+      id: makeId(), title: titleFor(), source, url: currentRoute, day: dayKey(new Date(now)),
+      started_at: new Date(now).toISOString(), ended_at: new Date(now).toISOString(),
+      playback_ms: 0, study_ms: 0
+    };
+    recordCheckpoint = null; recordConflict = false; dirty = false; historyDirty = true;
+  }
+  function finishSession() {
+    saveRecord(true);
+    record = null; recordCheckpoint = null; dirty = false; previousKind = null; lastCounted = 0; historyDirty = true;
+    releaseLease();
+  }
+  function resetVideo() {
+    finishSession();
+    armed = false; manuallyPaused = false; recordConflict = false; idlePaused = false; lastFinishedMs = 0;
+    lastActivity = Date.now(); lastProgressAt = lastActivity;
+    lastPosition = NaN; wasPaused = true; previousSrc = ''; previousTitle = '';
+  }
+  function isVisible(doc) { return document.visibilityState === 'visible' && doc.visibilityState === 'visible'; }
+  function visibleRect(el) {
+    const r = el.getBoundingClientRect();
+    let doc = el.ownerDocument;
+    let left = r.left, top = r.top;
+    // DOM document identity is reliable in userscript isolated worlds, unlike
+    // comparing the page's WindowProxy with the userscript's window wrapper.
+    for (let depth = 0; doc !== document && doc?.documentElement !== document.documentElement; depth++) {
+      if (depth > 4) return null;
+      try {
+        const f = doc?.defaultView?.frameElement;
+        if (!f) return null;
+        const fr = f.getBoundingClientRect();
+        left += fr.left + (f.clientLeft || 0);
+        top += fr.top + (f.clientTop || 0);
+        doc = f.ownerDocument;
+      } catch { return null; }
+    }
+    const width = Math.max(0, Math.min(left + r.width, innerWidth) - Math.max(left, 0));
+    const height = Math.max(0, Math.min(top + r.height, innerHeight) - Math.max(top, 0));
+    return { left, top, width: r.width, height: r.height, visibleWidth: width, visibleHeight: height };
+  }
+  function discoverShadowRoots(root) {
+    const now = Date.now();
+    const cached = shadowCache.get(root);
+    if (cached && now - cached.at < 3000) return cached.roots.filter(r => r.host?.isConnected);
+    const roots = [];
+    for (const el of root.querySelectorAll('*')) {
+      // Inspect open DOM only, and never descend into our own UI.
+      if (el.id !== 'immersion-tracker-root' && el.shadowRoot) roots.push(el.shadowRoot);
+    }
+    shadowCache.set(root, { at: now, roots });
+    return roots;
+  }
+  function playerCandidates(doc, list, root = doc, depth = 0, deep = false) {
+    if (depth > 6) return;
+    if (root === doc) observeActivity(doc);
+    for (const v of root.querySelectorAll('video')) {
+      playerScan.videos++;
+      const r = visibleRect(v);
+      if (r && r.width >= 120 && r.height >= 70 && r.visibleWidth >= 80 && r.visibleHeight >= 45) {
+        const c = doc.defaultView?.getComputedStyle(v);
+        if (c && c.visibility !== 'hidden' && c.display !== 'none' && c.opacity !== '0')
+          list.push({ v, doc, r, score: r.visibleWidth * r.visibleHeight });
+      }
+    }
+    for (const frame of root.querySelectorAll('iframe')) {
+      playerScan.frames++;
+      try {
+        if (frame.contentDocument && frame.contentDocument.defaultView)
+          playerCandidates(frame.contentDocument, list, frame.contentDocument, depth + 1, deep);
+        else playerScan.inaccessibleFrames++;
+      } catch { playerScan.inaccessibleFrames++; }
+    }
+    if (deep) for (const shadowRoot of discoverShadowRoots(root)) {
+      playerScan.shadowRoots++;
+      playerCandidates(doc, list, shadowRoot, depth + 1, true);
+    }
+  }
+  function watchPage() {
+    return source === 'BetterMelon' ? /^\/watch(?:\/|$)/i.test(location.pathname) : routeAllowed();
+  }
+  function findMedia() {
+    playerScan = { videos: 0, frames: 0, inaccessibleFrames: 0, shadowRoots: 0 };
+    if (!routeAllowed()) return null;
+    const list = [];
+    playerCandidates(document, list);
+    // Some sites wrap their player in a web component. Try open shadow roots
+    // only when the light-DOM pass finds no player, to avoid scanning constantly.
+    if (!list.length && watchPage()) {
+      playerScan = { videos: 0, frames: 0, inaccessibleFrames: 0, shadowRoots: 0 };
+      playerCandidates(document, list, document, 0, true);
+    }
+    if (source === 'YouTube') {
+      const main = list.filter(x => x.v.classList.contains('html5-main-video') || x.v.closest('#movie_player, #player-container, ytd-shorts'));
+      if (main.length) return main.sort((a,b) => b.score-a.score)[0];
+    }
+    return list.sort((a,b) => b.score-a.score)[0] || null;
+  }
+  // Require evidence of the active video interface, not just an injected extension
+  // container or a browser toolbar icon. These are DOM integration markers, not a
+  // supported Migaku API; unknown/hidden/disabled interfaces deliberately fail closed.
+  // Modern markers: #MigakuShadowDom, Toolbar__control__item,
+  // ToolbarVideoOptions__column and SubtitleBrowser__header.
+  // Legacy marker: #migaku-toolbar-lsp-selected[data-lang].
+  function renderedMigakuControl(el) {
+    if (!el || !el.isConnected) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    // Traverse shadow-host boundaries too, so a hidden/disabled toolbar cannot count.
+    for (let node = el; node; node = node.parentElement || node.getRootNode()?.host || null) {
+      if (node.hidden || node.getAttribute('aria-hidden') === 'true' ||
+          node.getAttribute('aria-disabled') === 'true' || node.hasAttribute('inert')) return false;
+      const css = node.ownerDocument.defaultView?.getComputedStyle(node);
+      if (!css || css.display === 'none' || css.visibility === 'hidden' ||
+          css.visibility === 'collapse' || css.opacity === '0') return false;
+    }
+    return true;
+  }
+  function controlLabels(el) {
+    return [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title')]
+      .filter(Boolean).map(label => label.replace(/\s+/g, ' ').trim());
+  }
+  function controlText(el) {
+    return [el, ...el.querySelectorAll('[aria-label], [title]')].flatMap(controlLabels).join(' ');
+  }
+  function detectMigaku(doc = mediaDoc) {
+    let reason = 'Migaku not detected on this page';
+    for (const d of new Set([document, doc])) {
+      if (!d || !d.defaultView) continue;
+      if (d !== document && !d.defaultView.frameElement?.isConnected) continue;
+      try {
+        const modern = d.getElementById('MigakuShadowDom');
+        if (modern?.isConnected) {
+          const root = modern.shadowRoot;
+          if (!root) { reason = 'Migaku container found, but its controls are not accessible'; continue; }
+          const enablePrompt = [...root.querySelectorAll('button, [role="button"]')].some(el =>
+            renderedMigakuControl(el) && controlLabels(el).some(label =>
+              /^(?:enable|activate|turn on|start) migaku(?: toolbar| on this page)?[.!]?$/i.test(label)));
+          if (enablePrompt) { reason = 'Migaku is waiting to be enabled'; continue; }
+          const option = [...root.querySelectorAll('.ToolbarVideoOptions__column, .SubtitleBrowser__header')]
+            .some(renderedMigakuControl);
+          const videoControl = [...root.querySelectorAll('.Toolbar__control__item')].some(el =>
+            renderedMigakuControl(el) &&
+            /\b(?:subtitle(?:s| browser)?|video settings|video options|playback|pause on|skip mode)\b/i.test(controlText(el)));
+          if (option || videoControl) return { active: true, reason: 'Migaku video controls detected' };
+          reason = 'Migaku container found; active video controls not detected';
+          continue;
+        }
+        const legacy = d.getElementById('migaku-toolbar-lsp-selected');
+        if (legacy) {
+          const lang = (legacy.getAttribute('data-lang') || '').trim().toLowerCase();
+          const loading = d.getElementById('migaku-toolbar-loading');
+          if (lang && !/^(disabled|none|off|false|undefined|null)$/.test(lang) &&
+              renderedMigakuControl(legacy) && !renderedMigakuControl(loading))
+            return { active: true, reason: 'Migaku legacy toolbar enabled' };
+          reason = 'Migaku legacy toolbar inactive or loading';
+        }
+      } catch { reason = 'Migaku state could not be verified'; }
+    }
+    return { active: false, reason };
+  }
+  function isAd() {
+    return source === 'YouTube' && !!document.querySelector('#movie_player.ad-showing, #movie_player.ad-interrupting, .html5-video-player.ad-showing');
+  }
+  function observeActivity(doc) {
+    if (observedDocs.has(doc)) return;
+    observedDocs.add(doc);
+    const activity = e => {
+      if (e.isTrusted && !manuallyPaused) lastActivity = Date.now();
+    };
+    for (const type of ['pointerdown','pointermove','keydown','wheel','touchstart']) doc.addEventListener(type, activity, {capture:true, passive:true});
+  }
+  function attachMedia(next) {
+    if (media === next?.v) return;
+    mediaListenerAbort?.abort();
+    media = next?.v || null;
+    mediaDoc = next?.doc || document;
+    lastPosition = NaN;
+    lastProgressAt = Date.now();
+    wasPaused = true;
+    if (!media) return;
+    const ctrl = new AbortController();
+    mediaListenerAbort = ctrl;
+    for (const ev of ['play','playing','pause','ended','seeking','seeked','waiting','emptied']) {
+      media.addEventListener(ev, () => tick(), { signal: ctrl.signal });
+    }
+  }
+  function settle(now, migakuActive = detectMigaku().active) {
+    const dt = now - lastTick;
+    lastTick = now;
+    // A long suspended timer (sleep/background throttling) never adds unobserved time.
+    // Drop the last sampling interval if Migaku is no longer active. A user click,
+    // pagehide, editor, or timer tick all pass through this same mandatory gate.
+    if (checkRecordConflict() || !migakuActive || dt <= 0 || dt > 3000 || !previousKind || !record) return;
+    if (GM_getValue(LEASE, null)?.tab !== TAB) return;
+    record[previousKind + '_ms'] += dt;
+    record.ended_at = new Date(now).toISOString();
+    lastCounted = now;
+    dirty = true;
+  }
+  function tick() {
+    const now = Date.now();
+    try {
+      const next = findMedia();
+      migakuStatus = detectMigaku(next?.doc || document);
+      settle(now, migakuStatus.active);
+      previousKind = null;
+      settings = { ...DEFAULTS, ...GM_getValue(SETTINGS, {}) };
+      const nextRoute = sourceURL();
+      if (nextRoute !== currentRoute) {
+        resetVideo();
+        currentRoute = nextRoute;
+      }
+
+      attachMedia(next);
+      const visible = !!media && !!next && isVisible(mediaDoc);
+      const ad = isAd();
+      const paused = !media || media.paused;
+      const ended = media?.ended;
+      const src = media?.currentSrc || media?.src || '';
+      const currentTitle = titleFor();
+
+      if (media && !ad && src) {
+        // A source switch plus a changed episode title can indicate an in-page episode change.
+        // Resolution/quality changes alone are not a new session.
+        if (source === 'BetterMelon' && armed && previousSrc && src !== previousSrc &&
+            previousTitle && currentTitle !== previousTitle && !isGenericTitle(currentTitle)) resetVideo();
+        previousSrc = src;
+        previousTitle = currentTitle;
+      }
+      if (record && isGenericTitle(record.title) && !isGenericTitle(currentTitle)) {
+        record.title = currentTitle; dirty = true;
+      } else if (record && total(record) < 15000 && currentTitle && !isGenericTitle(currentTitle)) {
+        if (record.title !== currentTitle) { record.title = currentTitle; dirty = true; }
+      }
+
+      if (record && (dayKey(new Date(now)) !== record.day || (lastCounted && now - lastCounted > SESSION_GAP))) {
+        finishSession();
+      }
+      if (ended && armed) {
+        lastFinishedMs = record ? total(record) : lastFinishedMs;
+        finishSession(); armed = false; manuallyPaused = false; idlePaused = false;
+      }
+      if (media && !ad && !paused && !ended && migakuStatus.active && !manuallyPaused && visible) {
+        if (!armed) { armed = true; lastActivity = now; lastFinishedMs = 0; }
+        idlePaused = false;
+      }
+      if (media && paused && !wasPaused) lastActivity = now;
+      wasPaused = paused;
+      if (media && Number.isFinite(media.currentTime) && (Number.isNaN(lastPosition) || Math.abs(media.currentTime - lastPosition) > 0.04)) {
+        lastPosition = media.currentTime;
+        lastProgressAt = now;
+      }
+      let kind = null;
+      if (!media) stateLabel = 'No visible video';
+      else if (!migakuStatus.active) stateLabel = 'Migaku inactive — not counted';
+      else if (manuallyPaused) stateLabel = recordConflict ? 'Entry changed in another tab — click to start a new session' : 'Tracking paused — click to resume';
+      else if (!visible) stateLabel = 'Tab hidden';
+      else if (ad) stateLabel = 'Advertisement — not counted';
+      else if (!armed || ended) stateLabel = 'Ready — start playback';
+      else if (paused) {
+        const idle = clamp(Number(settings.studyIdleMinutes) || 5, 1, 30) * 60000;
+        if (now - lastActivity > idle) idlePaused = true;
+        if (!idlePaused) { kind = 'study'; stateLabel = 'Study pause — tracking'; }
+        else stateLabel = 'Idle — click to resume';
+      } else if (media.seeking || media.readyState < 2 || now - lastProgressAt > 2000) {
+        stateLabel = 'Buffering — not counted';
+      } else { kind = 'playback'; stateLabel = 'Playback — tracking'; }
+
+      if (kind && !acquireLease(now)) { kind = null; stateLabel = 'Tracking in another tab'; }
+      if (!kind) releaseLease();
+      if (kind && !record) {
+        newRecord(now);
+        lastFinishedMs = 0;
+        lastCounted = now;
+      }
+      previousKind = kind;
+
+      if (dirty && (now - lastSave >= SAVE_INTERVAL || !kind)) saveRecord();
+      updateOverlay(next);
+      if (dashboardOpen && now - dashUpdateAt >= 1000) updateDashboard(now);
+    } catch (e) {
+      previousKind = null;
+      migakuStatus = { active: false, reason: 'Detection or player error' };
+      stateLabel = 'Storage or player error — see console';
+      console.error('[' + APP_NAME + ']', e);
+      updateOverlay(null);
+    }
+  }
+  function toggleTracking() {
+    // Indirect tab/idle pauses can be resumed with a click without changing the video.
+    if (!media) return;
+    migakuStatus = detectMigaku();
+    settle(Date.now(), migakuStatus.active);
+    previousKind = null;
+    // The counter is not a bypass for the Migaku requirement.
+    if (!migakuStatus.active) { tick(); return; }
+    if (manuallyPaused || !armed || !previousKindWasActive()) {
+      manuallyPaused = false; recordConflict = false; armed = true; idlePaused = false;
+      lastActivity = Date.now(); lastProgressAt = lastActivity;
+    } else {
+      manuallyPaused = true;
+      releaseLease();
+      saveRecord(true);
+    }
+    tick();
+  }
+  function previousKindWasActive() {
+    return stateLabel === 'Playback — tracking' || stateLabel === 'Study pause — tracking';
+  }
+
+  // Interface is isolated from the streaming site's CSS and Migaku controls.
+  const css = `
+    :host { all:initial; color-scheme:dark; font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    * { box-sizing:border-box; }
+    button,input,select { font:inherit; }
+    button { cursor:pointer; }
+    .counter { pointer-events:auto; position:fixed; z-index:2147483646; display:flex; align-items:center; gap:8px; padding:7px 9px; border:1px solid #ffffff20; border-radius:8px; background:#101215dd; color:#f2f3f5; font-size:13px; line-height:18px; font-weight:650; font-variant-numeric:tabular-nums; box-shadow:0 3px 12px #0004; backdrop-filter:blur(8px); touch-action:none; min-height:31px; user-select:none; white-space:nowrap; }
+    .counter[hidden], [hidden] { display:none!important; }
+    .dashboard-button { padding:7px 8px; font-size:14px; justify-content:center; }
+    .counter:hover { background:#111319f5; border-color:#ffffff46; }
+    .counter:not(.running) { color:#a7aab1; }
+    .counter svg { width:12px; height:12px; color:#a7aab1; }
+    .counter.running svg { color:#70d8a5; }
+    .counter .migaku-lock { font-size:11px; font-weight:500; color:#e1b77a; }
+    .counter:focus-visible,button:focus-visible,a:focus-visible { outline:2px solid #70d8a5; outline-offset:3px; }
+    .backdrop { pointer-events:auto; position:fixed; inset:0; z-index:2147483647; background:#0009; display:flex; align-items:center; justify-content:center; padding:18px; }
+    .panel { width:min(660px,100%); max-height:min(92vh,900px); overflow:auto; padding:25px; color:#e9eaf0; background:#141518; border:1px solid #34363d; border-radius:18px; box-shadow:0 30px 100px #000a; font-size:14px; line-height:1.5; scrollbar-color:#484b54 #141518; }
+    .head,.row,.actions,.entry-head,.entry-parts { display:flex; align-items:center; gap:10px; }
+    .between { justify-content:space-between; }
+    .head { margin-bottom:22px; }
+    .brand { font-size:13px; letter-spacing:.12em; font-weight:750; }
+    .brand span { color:#70d8a5; }
+    .muted { color:#a4a7b1; font-size:12px; }
+    .hero { text-align:center; padding:7px 0 20px; }
+    .hero-label { color:#a4a7b1; font-size:12px; }
+    .hero-value { font-size:clamp(30px,6vw,49px); line-height:1.2; font-weight:700; letter-spacing:-.045em; font-variant-numeric:tabular-nums; margin:7px 0; color:#f5f6f8; }
+    .track { height:6px; background:#35373e; border-radius:99px; overflow:hidden; }
+    .fill { background:#70d8a5; border-radius:99px; height:100%; }
+    .progress-meta { display:flex; justify-content:space-between; margin-top:9px; color:#b5b7c1; font-size:12px; }
+    .stats { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin:19px 0; }
+    .stat { background:#202126; border:1px solid #2b2d33; padding:12px; border-radius:11px; min-width:0; }
+    .stat .value { font-weight:650; font-size:19px; line-height:1.4; letter-spacing:-.025em; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+    .green { color:#70d8a5; } .amber { color:#e1b77a; }
+    h2 { font-size:16px; margin:0; font-weight:650; letter-spacing:-.02em; }
+    .section { border-top:1px solid #303238; padding-top:18px; margin-top:20px; }
+    .projection { display:grid; grid-template-columns:1fr 1fr; gap:14px; background:#202126; padding:12px 14px; border-radius:11px; }
+    .projection strong { display:block; margin-top:3px; font-size:14px; }
+    .chart { display:grid; grid-template-columns:repeat(7,1fr); gap:9px; margin-top:15px; height:110px; align-items:end; }
+    .bar-col { display:flex; height:100%; flex-direction:column; align-items:center; justify-content:flex-end; gap:5px; min-width:0; font-size:11px; color:#a4a7b1; }
+    .bar-area { display:flex; align-items:flex-end; justify-content:center; height:68px; width:100%; }
+    .bar { width:65%; max-width:35px; min-height:2px; border-radius:4px 4px 2px 2px; background:#426f5e; }
+    .bar.today { background:#70d8a5; }
+    .day { display:flex; align-items:center; justify-content:space-between; margin:18px 0 7px; color:#b5b7c1; font-size:12px; font-weight:650; }
+    .entry { border:1px solid #303238; border-radius:11px; padding:12px; margin-bottom:8px; background:#1a1b20; }
+    .entry-title { min-width:0; flex:1; overflow-wrap:anywhere; font-weight:650; line-height:1.35; }
+    .entry-time { font-size:17px; font-weight:700; white-space:nowrap; font-variant-numeric:tabular-nums; }
+    .entry-meta { font-size:11px; color:#a4a7b1; margin:4px 0 9px; }
+    .mix { height:5px; display:flex; background:#32343a; border-radius:99px; overflow:hidden; }
+    .mix .play { background:#70d8a5; } .mix .study { background:#e1b77a; }
+    .entry-parts { margin-top:7px; font-size:11px; flex-wrap:wrap; gap:9px; }
+    .entry-parts .spacer { flex:1; }
+    .btn { border:1px solid #44464e; border-radius:7px; background:#22242a; color:#eceef2; padding:7px 11px; font-size:12px; font-weight:600; white-space:nowrap; }
+    .btn:hover { background:#34363e; }
+    .btn.primary { background:#70d8a5; color:#10241b; border-color:#70d8a5; }
+    .btn.primary:hover { background:#8de8b8; }
+    .btn.subtle { background:transparent; border-color:transparent; color:#aaaeb9; padding:4px 6px; }
+    .btn.subtle:hover { background:#303238; color:#f2f3f5; }
+    .btn.danger { color:#f2a2a2; }
+    .close { font-size:23px; line-height:1; padding:4px 8px; }
+    .actions { flex-wrap:wrap; }
+    .empty { margin:14px 0; border:1px dashed #3b3d45; border-radius:10px; padding:17px; color:#a4a7b1; text-align:center; font-size:13px; }
+    details { color:#b5b7c1; }
+    summary { cursor:pointer; font-weight:650; }
+    .setting { display:flex; align-items:center; justify-content:space-between; gap:15px; margin:14px 0; }
+    input,select { min-width:0; border:1px solid #454751; border-radius:7px; padding:8px; background:#202126; color:#f3f4f6; }
+    input[type=checkbox] { accent-color:#70d8a5; width:18px; height:18px; flex:none; }
+    input[type=number] { max-width:100%; }
+    .editor { border:1px solid #454751; padding:15px; border-radius:11px; margin-top:10px; background:#1d1e23; }
+    .formgrid { display:grid; grid-template-columns:1fr 1fr; gap:11px; margin:12px 0; }
+    .formgrid label { display:flex; flex-direction:column; gap:5px; font-size:12px; color:#b5b7c1; min-width:0; }
+    .formgrid label.full { grid-column:1/-1; }
+    .msg { color:#e1b77a; font-size:12px; margin-top:9px; }
+    .note { font-size:11px; color:#a4a7b1; line-height:1.55; margin-top:12px; }
+    @media(max-width:480px) { .panel { padding:16px; } .backdrop { padding:8px; } .stats { grid-template-columns:repeat(2,minmax(0,1fr)); } .stat .value { font-size:17px; } .projection { grid-template-columns:1fr; } .chart { gap:3px; } .entry-time {font-size:15px;} }
+  `;
+  const host = document.createElement('div');
+  host.id = 'immersion-tracker-root';
+  // Isolate the UI from page stacking/positioning styles. The host itself is
+  // transparent to input; only its actual counter and dashboard are clickable.
+  for (const [name, value] of Object.entries({position:'fixed',inset:'0',display:'block',zIndex:'2147483647',pointerEvents:'none'})) {
+    host.style.setProperty(name.replace(/[A-Z]/g, x => '-' + x.toLowerCase()), value, 'important');
+  }
+  host.setAttribute('data-version', VERSION);
+  const shadow = host.attachShadow({ mode: 'open' });
+  const style = document.createElement('style'); style.textContent = css; shadow.append(style);
+  const counter = document.createElement('button');
+  counter.type = 'button'; counter.className = 'counter'; counter.hidden = true;
+  counter.innerHTML = '<span class="clock">00:00:00</span><span class="migaku-lock" hidden>Migaku off</span><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.5 13 8 4 13.5Z"/></svg>';
+  shadow.append(counter);
+  const dashboardButton = document.createElement('button');
+  dashboardButton.type = 'button'; dashboardButton.className = 'counter dashboard-button';
+  dashboardButton.hidden = true; dashboardButton.textContent = '⋯';
+  dashboardButton.title = 'Open Immersion Tracker dashboard';
+  dashboardButton.setAttribute('aria-label', 'Open Immersion Tracker dashboard');
+  shadow.append(dashboardButton);
+  const backdrop = document.createElement('div');
+  backdrop.className = 'backdrop'; backdrop.hidden = true;
+  backdrop.innerHTML = `
+    <section class="panel" role="dialog" aria-modal="true" aria-label="Immersion Tracker dashboard">
+      <header class="head between"><div class="brand"><span>●</span> IMMERSION TRACKER</div><button class="btn subtle close" id="close" aria-label="Close dashboard">×</button></header>
+      <div class="hero"><div class="hero-label">Immersion remaining</div><div class="hero-value" id="remaining">—</div>
+        <div class="track"><div class="fill" id="progress" style="width:0%"></div></div>
+        <div class="progress-meta"><span id="completed">0s completed</span><span id="percent">0.00%</span></div>
+        <div class="muted" id="goal-display" style="margin-top:8px">Goal: —</div>
+      </div>
+      <div class="row between" style="padding:8px 0; border-bottom:1px solid #303238;"><span class="muted">Migaku on this page</span><span id="migaku-detection" class="muted" role="status">Checking…</span></div>
+      <div class="row between" style="padding:8px 0; border-bottom:1px solid #303238;"><span class="muted">Player</span><span id="player-status" class="muted" role="status">Checking…</span></div>
+      <div class="stats">
+        <div class="stat"><div class="muted">Current session</div><div class="value green" id="current">00:00:00</div></div>
+        <div class="stat"><div class="muted">Today</div><div class="value" id="today">0s</div></div>
+        <div class="stat"><div class="muted">This week</div><div class="value" id="week">0s</div></div>
+        <div class="stat"><div class="muted">Playback</div><div class="value" id="play-total">0s</div></div>
+        <div class="stat"><div class="muted">Paused study</div><div class="value" id="study-total">0s</div></div>
+        <div class="stat"><div class="muted">Next milestone</div><div class="value" id="milestone">—</div><div class="muted" id="milestone-left"></div></div>
+      </div>
+      <div class="projection"><div><div class="muted">Rolling daily average</div><strong id="average">—</strong></div><div><div class="muted">Projected completion</div><strong id="projection">—</strong></div></div>
+      <div class="section"><div class="row between"><h2>Last 7 days</h2><span class="muted" id="seven-total">0s</span></div><div class="chart" id="chart"></div></div>
+      <div class="section"><div class="row between"><h2>Session history</h2><button class="btn" id="add">+ Add entry</button></div>
+        <div class="editor" id="editor" hidden>
+          <h2 id="editor-title">Add immersion</h2>
+          <form id="entry-form">
+            <div class="formgrid">
+              <label class="full">Title<input id="edit-title" maxlength="240" required></label>
+              <label>Date<input id="edit-date" type="date" required></label>
+              <label>Start time<input id="edit-time" type="time" required></label>
+              <label>Playback (minutes)<input id="edit-play" type="number" min="0" max="1440" step="any" required></label>
+              <label>Paused study (minutes)<input id="edit-study" type="number" min="0" max="1440" step="any" required></label>
+            </div>
+            <div class="actions"><button class="btn primary" type="submit">Save entry</button><button type="button" class="btn" id="cancel-edit">Cancel</button></div>
+            <div class="msg" id="edit-error" role="status"></div>
+          </form>
+        </div>
+        <div id="history"></div><button class="btn" id="more" hidden>Show more</button>
+      </div>
+      <div class="section"><details><summary>Settings</summary>
+        <div class="setting">
+          <label for="goal-hours"><strong>Immersion goal</strong><br><span class="muted">Change your target without resetting recorded time.</span></label>
+          <div class="row" style="flex-wrap:wrap;justify-content:flex-end"><input type="number" id="goal-hours" min="1" max="100000" step="1" style="width:100px" aria-label="Immersion goal in hours"><span class="muted">hours</span><button class="btn" id="save-goal">Save</button></div>
+        </div>
+        <div class="msg" id="goal-status" role="status"></div>
+        <div class="note">Automatic tracking requires active Migaku video controls on both BetterMelon and YouTube. This requirement cannot be bypassed by clicking the timer.</div>
+        <label class="setting"><span>Study pause idle limit<br><span class="muted">Minutes since last interaction while paused.</span></span><input type="number" id="idle-limit" min="1" max="30" step="1" style="width:70px"></label>
+        <button class="btn" id="reset-position">Reset counter position</button>
+      </details></div>
+      <div class="section actions"><button class="btn" id="json">Export JSON</button><button class="btn" id="csv">Export CSV</button><button class="btn" id="import">Import JSON</button><input id="import-file" type="file" accept=".json,application/json" hidden></div>
+      <div class="msg" id="message" role="status"></div>
+      <div class="note">Automatic time is counted only while a video tab is visible and Migaku is active. Playback and engaged study pauses both reduce the countdown to your chosen goal. Click the counter to pause or resume; use the adjacent ⋯ button or right-click to open this dashboard. All records are stored locally in your userscript manager.</div>
+    </section>`;
+  shadow.append(backdrop);
+  const $ = id => shadow.getElementById(id);
+  const panel = backdrop.querySelector('.panel');
+  const make = (tag, cls, txt) => { const el = document.createElement(tag); if(cls) el.className = cls; if(txt !== undefined) el.textContent = txt; return el; };
+  let position = GM_getValue(POSITION, null);
+  let drag = null, releaseGuard = null, lastContextAt = -Infinity;
+  let editId = null, editFingerprint = null, historyLimit = 30, lastHistorySignature = '', lastFocus = null;
+  function mountHost() {
+    // Browsers only render descendants of the fullscreen element while fullscreen.
+    const fullscreen = document.fullscreenElement;
+    const parent = fullscreen && fullscreen.tagName !== 'VIDEO' && fullscreen.tagName !== 'IFRAME' ? fullscreen : document.documentElement;
+    if (host.parentNode !== parent) parent.appendChild(host);
+  }
+  function diagnosticText() {
+    return APP_NAME + ' v' + VERSION + '\nSite: ' + location.hostname +
+      '\nPlayer: ' + (media ? 'found' : 'not found') +
+      '\nVideos found: ' + playerScan.videos +
+      '\nFrames: ' + playerScan.frames + ' (' + playerScan.inaccessibleFrames + ' inaccessible)' +
+      '\nOpen shadow roots inspected: ' + playerScan.shadowRoots +
+      '\nMigaku: ' + migakuStatus.reason +
+      '\nStatus: ' + stateLabel;
+  }
+  function updateOverlay(next) {
+    mountHost();
+    host.setAttribute('data-player', next ? 'found' : 'not-found');
+    host.setAttribute('data-migaku', migakuStatus.active ? 'active' : 'not-detected');
+    host.setAttribute('data-state', stateLabel);
+    const fallback = !next?.r;
+    // A missing/unready player should still show a status on a watch page so
+    // the user can distinguish detection trouble from a non-running script.
+    const r = next?.r || { left:0, top:0, width:innerWidth, height:innerHeight };
+    counter.hidden = (fallback && !watchPage()) || document.visibilityState !== 'visible';
+    dashboardButton.hidden = counter.hidden;
+    if (counter.hidden) return;
+    counter.classList.toggle('running', !!previousKind);
+    const lock = counter.querySelector('.migaku-lock');
+    lock.hidden = !fallback && migakuStatus.active;
+    lock.textContent = fallback ? 'No video' : 'Migaku off';
+    counter.querySelector('.clock').textContent = clock(record ? total(record) : lastFinishedMs);
+    counter.querySelector('path').setAttribute('d', previousKind ? 'M3 3H6V13H3Z M10 3H13V13H10Z' : 'M4 2.5 13 8 4 13.5Z');
+    counter.title = diagnosticText() + '\n' + (fallback ? 'Click: dashboard' : 'Click: pause/resume') + ' · Right-click: dashboard · Drag: reposition';
+    counter.setAttribute('aria-label', clock(record ? total(record) : lastFinishedMs) + '. ' + stateLabel);
+    if (!drag) {
+      const w = counter.offsetWidth || 105, h = counter.offsetHeight || 32;
+      const left = !fallback && position ? r.left + (r.width - w) * position.x : r.left + r.width - w - 12;
+      const top = !fallback && position ? r.top + (r.height - h) * position.y : r.top + 12;
+      counter.style.left = clamp(left, 4, Math.max(4, innerWidth - w - 4)) + 'px';
+      counter.style.top = clamp(top, 4, Math.max(4, innerHeight - h - 4)) + 'px';
+    }
+    layoutDashboardButton();
+  }
+  function layoutDashboardButton() {
+    if (counter.hidden) return;
+    const left = parseFloat(counter.style.left) || 0, top = parseFloat(counter.style.top) || 0;
+    const width = dashboardButton.offsetWidth || 30, gap = 5;
+    let x = left - width - gap;
+    if (x < 4) x = left + (counter.offsetWidth || 105) + gap;
+    dashboardButton.style.left = clamp(x,4,Math.max(4,innerWidth-width-4)) + 'px';
+    dashboardButton.style.top = top + 'px';
+  }
+  function activateCounter() {
+    if (!media) { openDashboard(); return; }
+    toggleTracking();
+  }
+  function consume(e) {
+    // Prevent native click synthesis/default actions and other site listeners.
+    if (e.cancelable) e.preventDefault();
+    e.stopImmediatePropagation();
+  }
+  function contextDashboard() {
+    const now = Date.now();
+    if (now - lastContextAt < 400) return;
+    lastContextAt = now;
+    openDashboard();
+  }
+  function moveDrag(e) {
+    if (!drag) return;
+    const dx=e.clientX-drag.x, dy=e.clientY-drag.y;
+    if (Math.abs(dx)+Math.abs(dy)>5) drag.moved=true;
+    if (!drag.moved) return;
+    counter.style.left=clamp(drag.left+dx,4,Math.max(4,innerWidth-counter.offsetWidth-4))+'px';
+    counter.style.top=clamp(drag.top+dy,4,Math.max(4,innerHeight-counter.offsetHeight-4))+'px';
+    layoutDashboardButton();
+  }
+  function finishDrag(e, cancelled=false) {
+    if (!drag || drag.id !== e.pointerId) return;
+    if (!cancelled) moveDrag(e);
+    const moved=drag.moved;
+    if (moved && media) {
+      const r=visibleRect(media), c=counter.getBoundingClientRect();
+      if (r) {
+        position={x:clamp((c.left-r.left)/Math.max(1,r.width-c.width),0,1),y:clamp((c.top-r.top)/Math.max(1,r.height-c.height),0,1)};
+        GM_setValue(POSITION,position);
+      }
+    }
+    drag=null;
+    try { if(counter.hasPointerCapture(e.pointerId)) counter.releasePointerCapture(e.pointerId); } catch {}
+    releaseGuard={at:Date.now(),x:e.clientX,y:e.clientY};
+    if (!cancelled && !moved && e.button===0) activateCounter();
+  }
+  function counterInput(e) {
+    const path=e.composedPath?.() || [];
+    const overCounter=!counter.hidden && (path.includes(counter) || e.target===counter);
+    const overDashboard=!dashboardButton.hidden && (path.includes(dashboardButton)||e.target===dashboardButton);
+    const isDrag=!!drag && (e.pointerId===undefined || e.pointerId===drag.id);
+    const type=e.type;
+    // Suppress compatibility mouse events after our pointerup, even if the
+    // browser retargets them when pointer capture is released outside the UI.
+    if(type==='pointerdown' && !overCounter && !overDashboard && !isDrag) releaseGuard=null;
+    const afterRelease=!!releaseGuard && Date.now()-releaseGuard.at<600 &&
+      ['mouseup','click','dblclick','auxclick'].includes(type) &&
+      Math.abs((e.clientX??Infinity)-releaseGuard.x)<8 &&
+      Math.abs((e.clientY??Infinity)-releaseGuard.y)<8;
+    if(!overCounter && !overDashboard && !isDrag && !afterRelease) return;
+    if(overDashboard && !isDrag) {
+      if(type==='keydown'||type==='keyup'||type==='keypress'){
+        if(!['Enter',' ','Spacebar'].includes(e.key)) return;
+        consume(e);
+        if(type==='keydown'&&!e.repeat)openDashboard();
+        return;
+      }
+      consume(e);
+      if(type==='pointerup' && e.button===0){
+        releaseGuard={at:Date.now(),x:e.clientX,y:e.clientY};openDashboard();
+      }else if(type==='click'&&!afterRelease){openDashboard();}
+      else if(type==='contextmenu'){contextDashboard();}
+      return;
+    }
+    if(type==='keydown'||type==='keyup'||type==='keypress') {
+      if(!overCounter || !['Enter',' ','Spacebar'].includes(e.key)) return;
+      consume(e);
+      if(type==='keydown' && !e.repeat)activateCounter();
+      return;
+    }
+    // At this point only a counter interaction (or its captured drag/release)
+    // is blocked: ordinary clicks elsewhere still reach the video as usual.
+    consume(e);
+    switch(type) {
+      case 'pointerdown':
+        if(e.button!==0 || e.isPrimary===false || !overCounter) return;
+        releaseGuard=null;
+        const r=counter.getBoundingClientRect();
+        drag={id:e.pointerId,x:e.clientX,y:e.clientY,left:r.left,top:r.top,moved:false};
+        try { counter.setPointerCapture(e.pointerId); } catch {}
+        break;
+      case 'pointermove':
+        if(isDrag) moveDrag(e);
+        break;
+      case 'pointerup':
+        if(isDrag)finishDrag(e);
+        else if(overCounter && e.button===2)contextDashboard();
+        break;
+      case 'pointercancel':
+        if(isDrag)finishDrag(e,true);
+        break;
+      case 'contextmenu':
+        if(overCounter)contextDashboard();
+        break;
+      case 'click':
+        // Real pointer clicks were handled exactly once on pointerup.
+        // A click without a pointer sequence (e.g. assistive tech) still works.
+        if(overCounter && !isDrag && (!releaseGuard || Date.now()-releaseGuard.at>=600))activateCounter();
+        break;
+    }
+  }
+  handleCounterInput=counterInput;
+  // Non-composed/synthetic target events do not always reach window capture.
+  // Route them through the same gate, and contain all other dashboard events at
+  // the shadow boundary without interfering with native form controls.
+  for(const type of inputEvents){
+    counter.addEventListener(type,counterInput,{passive:false});
+    dashboardButton.addEventListener(type,counterInput,{passive:false});
+    shadow.addEventListener(type,e=>{
+      if(e.composedPath?.().includes(backdrop)) e.stopPropagation();
+    },{passive:true});
+  }
+
+  function openDashboard() {
+    lastFocus = document.activeElement;
+    dashboardOpen=true;
+    backdrop.hidden=false;
+    settings={...DEFAULTS,...GM_getValue(SETTINGS,{})};
+    $('goal-hours').value=goalHours();
+    $('goal-status').textContent='';
+    $('idle-limit').value=clamp(Number(settings.studyIdleMinutes)||5,1,30);
+    lastHistorySignature=''; historyDirty=true;
+    updateDashboard(Date.now());
+    $('close').focus();
+  }
+  function closeDashboard() {
+    dashboardOpen=false;
+    backdrop.hidden=true;
+    $('editor').hidden=true; editId=null; editFingerprint=null;
+    if (lastFocus && typeof lastFocus.focus === 'function') lastFocus.focus();
+  }
+  $('close').onclick=closeDashboard;
+  backdrop.addEventListener('click',e=>{if(e.target===backdrop)closeDashboard();});
+  shadow.addEventListener('keydown',e=>{ if(e.key==='Escape'&&dashboardOpen){e.stopPropagation();closeDashboard();} });
+  // Avoid keyboard commands in editors reaching the site's video player.
+  shadow.addEventListener('keydown', e => { if(dashboardOpen) e.stopPropagation(); });
+  function saveGoal() {
+    const value=$('goal-hours').value;
+    if(!validGoalHours(value)){
+      $('goal-status').textContent='Enter a whole number from 1 to '+MAX_GOAL_HOURS.toLocaleString('en-GB')+' hours.';
+      return;
+    }
+    persistSettings({goalHours:Number(value)});
+    $('goal-hours').value=goalHours();
+    $('goal-status').textContent='Goal saved. Your immersion history is unchanged.';
+    updateDashboard();
+  }
+  $('save-goal').onclick=saveGoal;
+  $('goal-hours').addEventListener('keydown',e=>{
+    if(e.key==='Enter'){e.preventDefault();saveGoal();}
+  });
+  $('goal-hours').oninput=()=>{$('goal-status').textContent='';};
+  $('idle-limit').onchange=()=>{
+    persistSettings({studyIdleMinutes:clamp(Math.round(Number($('idle-limit').value)||5),1,30)});
+    $('idle-limit').value=settings.studyIdleMinutes;
+  };
+  $('reset-position').onclick=()=>{position=null;GM_deleteValue(POSITION);tick();};
+  function set(id, value) { $(id).textContent=value; }
+  function updateDashboard(now=Date.now()) {
+    dashUpdateAt=now;
+    const detection = $('migaku-detection');
+    detection.textContent = migakuStatus.active ? 'Active — ' + migakuStatus.reason : 'Waiting — ' + migakuStatus.reason;
+    detection.classList.toggle('green', migakuStatus.active);
+    detection.classList.toggle('amber', !migakuStatus.active);
+    const player = $('player-status');
+    player.textContent = media ? 'Detected — ' + stateLabel : 'Not detected — ' + playerScan.inaccessibleFrames + ' inaccessible frame(s)';
+    player.title = diagnosticText();
+    const entries=records(), lifetime=sum(entries);
+    const today=dayKey(), monday=new Date();
+    monday.setDate(monday.getDate()-(monday.getDay()+6)%7);
+    const mondayKey=dayKey(monday);
+    const play=entries.reduce((s,e)=>s+e.playback_ms,0);
+    const study=entries.reduce((s,e)=>s+e.study_ms,0);
+    const targetHours=goalHours(), target=targetHours*HOUR_MS;
+    const remaining=Math.max(0,target-lifetime);
+    set('goal-display','Goal: '+targetHours.toLocaleString('en-GB')+'h');
+    const remSeconds=Math.ceil(remaining/1000);
+    set('remaining', Math.floor(remSeconds/3600).toLocaleString('en-GB')+'h '+pad(Math.floor(remSeconds/60)%60)+'m '+pad(remSeconds%60)+'s');
+    set('completed',duration(lifetime)+' completed');
+    const p=clamp(lifetime/target*100,0,100);set('percent',p.toFixed(2)+'%');
+    $('progress').style.width=p+'%';
+    set('current',clock(record?total(record):lastFinishedMs));
+    set('today',duration(sum(entries.filter(e=>e.day===today))));
+    set('week',duration(sum(entries.filter(e=>e.day>=mondayKey&&e.day<=today))));
+    set('play-total',duration(play));set('study-total',duration(study));
+    // Keep the original 50-hour checkpoints for larger goals; provide smaller
+    // milestones for shorter targets, and never show one beyond the goal.
+    const milestoneStep=targetHours<50?Math.max(1,Math.ceil(targetHours/5)):targetHours<250?10:50;
+    const nextMilestone=Math.min(targetHours,(Math.floor(lifetime/(milestoneStep*HOUR_MS))+1)*milestoneStep);
+    set('milestone',remaining===0?'Complete':nextMilestone.toLocaleString('en-GB')+'h');
+    set('milestone-left',remaining===0?'':duration(nextMilestone*3600000-lifetime)+' to go');
+    const recent=entries.filter(e=>e.day>=dayAgo(29)&&e.day<=today);
+    const first=entries.length?entries.reduce((min,e)=>e.day<min?e.day:min,today):null;
+    const days=first?Math.min(30,Math.max(1, Math.round((dayDate(today)-dayDate(first))/86400000)+1)):30;
+    const average=sum(recent)/days;
+    set('average',average>0?duration(average)+'/day':'—');
+    const projected=new Date(); const daysToGo=average>0?Math.ceil(remaining/average):Infinity;
+    if(Number.isFinite(daysToGo)&&daysToGo<36500)projected.setDate(projected.getDate()+daysToGo);
+    set('projection',remaining===0?'Goal reached':average>0&&daysToGo<36500?projected.toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'}):'More data needed');
+    const series=Array.from({length:7},(_,i)=>{const key=dayAgo(6-i);return{key,n:sum(entries.filter(e=>e.day===key))};});
+    set('seven-total',duration(series.reduce((s,e)=>s+e.n,0)));
+    const max=Math.max(3600000,...series.map(e=>e.n));
+    const chart=$('chart');chart.replaceChildren();
+    for(const d of series){
+      const c=make('div','bar-col'), area=make('div','bar-area'), bar=make('div','bar'+(d.key===today?' today':''));
+      bar.style.height=Math.max(2,d.n/max*68)+'px';
+      c.title=dayDate(d.key).toLocaleDateString('en-GB')+' · '+duration(d.n);
+      c.append(make('span','',d.n>0?(d.n/3600000).toFixed(1)+'h':'—'),area,make('span','',dayDate(d.key).toLocaleDateString('en-GB',{weekday:'short'})));area.append(bar);chart.append(c);
+    }
+    // Avoid replacing a focused history button while the user is interacting.
+    const signature=entries.map(e=>e.id+':'+Math.floor(total(e)/1000)+':'+e.title+':'+e.day+':'+e.playback_ms).join('|')+'#'+historyLimit;
+    if(($('editor').hidden && !($('history').contains(shadow.activeElement))) && (historyDirty||signature!==lastHistorySignature) && (historyDirty||now-(updateDashboard.lastHistoryAt||0)>=5000)){
+      renderHistory(entries);historyDirty=false;lastHistorySignature=signature;updateDashboard.lastHistoryAt=now;
+    }
+  }
+  function renderHistory(entries) {
+    const list=$('history');list.replaceChildren();
+    const show=entries.slice(0,historyLimit);
+    if(!show.length)list.append(make('div','empty','No sessions yet. Start watching to record your first entry.'));
+    let lastDay=null;
+    for(const e of show){
+      if(e.day!==lastDay){
+        const row=make('div','day');
+        row.append(make('span','',e.day===dayKey()?'Today, '+dayDate(e.day).toLocaleDateString('en-GB',{day:'numeric',month:'long'}):dayDate(e.day).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric'})),
+          make('span','green',duration(sum(entries.filter(x=>x.day===e.day)))));
+        list.append(row);lastDay=e.day;
+      }
+      const entry=make('article','entry');
+      const head=make('div','entry-head');
+      head.append(make('div','entry-title',e.title),make('span','entry-time',duration(total(e))));
+      const time=x=>new Date(x).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
+      const meta=make('div','entry-meta',e.source+' · '+time(e.started_at)+'–'+time(e.ended_at)+(record?.id===e.id?' · Current session':''));
+      if(e.url)meta.title=e.url;
+      const mix=make('div','mix'), play=make('div','play'), study=make('div','study');
+      play.style.width=total(e)?100*e.playback_ms/total(e)+'%':'0%';
+      study.style.width=total(e)?100*e.study_ms/total(e)+'%':'0%';mix.append(play,study);
+      const parts=make('div','entry-parts');
+      parts.append(make('span','green',duration(e.playback_ms)+' playback'),make('span','amber',duration(e.study_ms)+' study'),make('span','spacer'));
+      const edit=make('button','btn subtle','Edit'), del=make('button','btn subtle danger','Delete');
+      edit.type=del.type='button';
+      edit.onclick=()=>openEditor(e);
+      del.onclick=()=>{
+        if(!confirm('Delete this immersion entry? This removes its time from your countdown.'))return;
+        if(record?.id===e.id){manuallyPaused=true;finishSession();}
+        GM_deleteValue(PREFIX+e.id);historyDirty=true;renderHistory(records());updateDashboard();
+      };
+      parts.append(edit,del);entry.append(head,meta,mix,parts);list.append(entry);
+    }
+    $('more').hidden=entries.length<=historyLimit;
+  }
+  $('more').onclick=()=>{historyLimit+=30;renderHistory(records());historyDirty=true;};
+  function openEditor(e=null){
+    // Get the newest checkpoint and pause the currently edited session.
+    if(e&&record?.id===e.id){
+      settle(Date.now());previousKind=null;manuallyPaused=true;releaseLease();saveRecord(true);
+      if(record?.id===e.id)e={...record};
+      else {set('message','This entry changed in another tab. Refreshing history.');historyDirty=true;updateDashboard();return;}
+    }
+    if(e){
+      const latest=GM_getValue(PREFIX+e.id,null);
+      if(!latest){set('message','This entry no longer exists. Refreshing history.');historyDirty=true;updateDashboard();return;}
+      e=latest;
+    }
+    editFingerprint=recordFingerprint(e);
+    editId=e?.id||null;
+    $('editor-title').textContent=e?'Edit immersion':'Add immersion';
+    $('edit-title').value=e?.title||'';
+    const start=e?new Date(e.started_at):new Date();
+    $('edit-date').value=e?.day||dayKey(start);
+    $('edit-time').value=pad(start.getHours())+':'+pad(start.getMinutes());
+    $('edit-play').value=e? +(e.playback_ms/60000).toFixed(5):0;
+    $('edit-study').value=e? +(e.study_ms/60000).toFixed(5):0;
+    $('edit-error').textContent='';$('editor').hidden=false;$('edit-title').focus();
+  }
+  $('add').onclick=()=>openEditor();
+  $('cancel-edit').onclick=()=>{$('editor').hidden=true;editId=null;editFingerprint=null;historyDirty=true;updateDashboard();};
+  $('entry-form').onsubmit=e=>{
+    e.preventDefault();
+    const title=$('edit-title').value.trim(), date=$('edit-date').value, time=$('edit-time').value;
+    const playback_ms=Math.round(Number($('edit-play').value)*60000), study_ms=Math.round(Number($('edit-study').value)*60000);
+    const start=new Date(date+'T'+time+':00');
+    if(!title||!Number.isFinite(start.getTime())||start.getTime()>Date.now()+60000||!Number.isFinite(playback_ms)||!Number.isFinite(study_ms)||playback_ms<0||study_ms<0||playback_ms+study_ms<=0||playback_ms+study_ms>86400000){
+      set('edit-error','Enter a valid date, title and positive duration (up to 24 hours).');return;
+    }
+    const prior=editId?GM_getValue(PREFIX+editId,null):null;
+    if(editId&&(!prior||recordFingerprint(prior)!==editFingerprint)){
+      set('edit-error','This entry changed in another tab. Cancel and reopen it before editing.');return;
+    }
+    const sameStart=prior&&prior.day===date&&pad(new Date(prior.started_at).getHours())+':'+pad(new Date(prior.started_at).getMinutes())===time;
+    const started_at=sameStart?prior.started_at:start.toISOString();
+    const unchangedDuration=prior&&Math.abs(total(prior)-playback_ms-study_ms)<2;
+    const updated={id:prior?.id||makeId(),title,source:prior?.source||'Manual',url:prior?.url||'',day:date,started_at,
+      ended_at:sameStart&&unchangedDuration?prior.ended_at:new Date(new Date(started_at).getTime()+playback_ms+study_ms).toISOString(),playback_ms,study_ms};
+    GM_setValue(PREFIX+updated.id,updated);
+    if(record?.id===updated.id){record={...updated};recordCheckpoint=recordFingerprint(updated);dirty=false;lastSave=Date.now();}
+    editId=null;editFingerprint=null;$('editor').hidden=true;historyDirty=true;renderHistory(records());updateDashboard();
+  };
+  function portable(e){
+    const playback_seconds=Math.round(e.playback_ms/1000*1000)/1000,study_seconds=Math.round(e.study_ms/1000*1000)/1000;
+    return {id:e.id,title:e.title,source:e.source,url:e.url,day:e.day,started_at:e.started_at,ended_at:e.ended_at,playback_seconds,study_seconds,total_seconds:Math.round((playback_seconds+study_seconds)*1000)/1000};
+  }
+  function download(name, data, type){
+    const url=URL.createObjectURL(new Blob([data],{type}));
+    const a=document.createElement('a');a.href=url;a.download=name;shadow.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }
+  $('json').onclick=()=>{
+    saveRecord(true);
+    download('immersion-tracker-'+dayKey()+'.json',JSON.stringify({schema_version:1,goal_hours:goalHours(),exported_at:new Date().toISOString(),entries:records().map(portable)},null,2),'application/json');
+  };
+  function csvCell(v){
+    let s=String(v??'');
+    // Protect spreadsheet applications from interpreting data as formulas.
+    if(typeof v==='string'&&/^[\s]*[=+\-@]/.test(s))s="'"+s;
+    return '"'+s.replaceAll('"','""')+'"';
+  }
+  $('csv').onclick=()=>{
+    saveRecord(true);
+    const columns=['id','title','source','url','day','started_at','ended_at','playback_seconds','study_seconds','total_seconds'];
+    const lines=[columns.join(','),...records().map(portable).map(e=>columns.map(k=>csvCell(e[k])).join(','))];
+    download('immersion-tracker-'+dayKey()+'.csv','\uFEFF'+lines.join('\r\n'),'text/csv;charset=utf-8');
+  };
+  $('import').onclick=()=>$('import-file').click();
+  $('import-file').onchange=async()=>{
+    const file=$('import-file').files[0];$('import-file').value='';
+    if(!file)return;
+    try{
+      if(file.size>25*1024*1024)throw new Error('File is too large.');
+      const data=JSON.parse(await file.text());
+      if(data.schema_version!==1||!Array.isArray(data.entries)||data.entries.length>100000)throw new Error('Choose a valid Immersion Tracker or legacy Project 1400 JSON export.');
+      let added=0,skipped=0;
+      const staged=[],seen=new Set();
+      for(const e of data.entries){
+        const play=e.playback_seconds,study=e.study_seconds,start=new Date(e.started_at),end=new Date(e.ended_at);
+        if(typeof e.id!=='string'||!/^[a-z0-9-]{1,100}$/i.test(e.id)||typeof e.title!=='string'||!e.title.trim()||
+          !Number.isFinite(play)||!Number.isFinite(study)||play<0||study<0||play+study<=0||play+study>86400||
+          !Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<start){
+          throw new Error('Invalid session in backup; nothing imported.');
+        }
+        if(GM_getValue(PREFIX+e.id,null)||record?.id===e.id||seen.has(e.id)){skipped++;continue;}
+        let url='';try{const u=new URL(e.url);if(u.protocol==='https:'&&/(^|\.)(youtube\.com|bettermelon\.ru)$/.test(u.hostname))url=u.href.slice(0,1000);}catch{}
+        const day=typeof e.day==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(e.day)&&Number.isFinite(dayDate(e.day).getTime())?e.day:dayKey(start);
+        seen.add(e.id);
+        staged.push({id:e.id,title:e.title.trim().slice(0,240),source:['YouTube','BetterMelon','Manual'].includes(e.source)?e.source:'Manual',url,day,
+          started_at:start.toISOString(),ended_at:end.toISOString(),playback_ms:Math.round(play*1000),study_ms:Math.round(study*1000)});
+      }
+      for(const e of staged){GM_setValue(PREFIX+e.id,e);added++;}
+      const goalNote=validGoalHours(data.goal_hours)&&Number(data.goal_hours)!==goalHours()
+        ? ' Backup goal: '+Number(data.goal_hours).toLocaleString('en-GB')+'h (current goal retained).':'';
+      set('message','Imported '+added+' entries; '+skipped+' duplicates skipped.'+goalNote);historyDirty=true;renderHistory(records());updateDashboard();
+    }catch(err){set('message','Import failed: '+err.message);}
+  };
+
+  GM_registerMenuCommand(APP_NAME + ' — Dashboard',openDashboard);
+  GM_registerMenuCommand(APP_NAME + ' — Pause / resume',toggleTracking);
+  GM_registerMenuCommand(APP_NAME + ' — Diagnostics', () => { tick(); alert(diagnosticText()); });
+  observeActivity(document);
+  document.addEventListener('visibilitychange',()=>{
+    tick();saveRecord(true);
+  });
+  document.addEventListener('fullscreenchange',()=>tick());
+  window.addEventListener('resize',()=>tick());
+  window.addEventListener('pagehide',()=>{settle(Date.now());previousKind=null;saveRecord(true);releaseLease();});
+  window.addEventListener('pageshow',()=>{lastTick=Date.now();previousKind=null;tick();});
+  // YouTube SPA navigation is also detected by the URL check in tick().
+  document.addEventListener('yt-navigate-finish',()=>tick());
+  setInterval(tick,500);
+  tick();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start, {once:true});
+  } else {
+    start();
+  }
+})();
