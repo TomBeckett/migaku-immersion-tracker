@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Immersion Tracker
 // @namespace    migaku-export
-// @version      1.3.2
+// @version      1.3.3
 // @homepageURL  https://github.com/TomBeckett/migaku-immersion-tracker
 // @supportURL   https://github.com/TomBeckett/migaku-immersion-tracker/issues
 // @updateURL    https://raw.githubusercontent.com/TomBeckett/migaku-immersion-tracker/main/migaku-immersion-tracker.user.js
@@ -45,7 +45,7 @@
 
   function start() {
   // Sessions stay in userscript storage. Optional MAL lookups send only a series title to Jikan.
-  const VERSION = '1.3.2';
+  const VERSION = '1.3.3';
   const APP_NAME = 'Immersion Tracker';
   const DEFAULT_GOAL_HOURS = 1400;
   const MAX_GOAL_HOURS = 100000;
@@ -59,8 +59,10 @@
   const SAVE_INTERVAL = 5000;
   const SESSION_GAP = 20 * 60 * 1000;
   const MAL_PREFIX = 'p1400.mal.v1.';
-  const MAL_TTL = 30 * 86400000, MAL_MISS_TTL = 86400000, MAL_RETRY_TTL = 3600000;
-  const DEFAULTS = { studyIdleMinutes: 5, goalHours: DEFAULT_GOAL_HOURS, malMetadata: false };
+  const MAL_RATE_LIMIT_KEY = 'p1400.mal.rate-limit-until';
+  const MAL_TTL = 30 * 86400000, MAL_MISS_TTL = 86400000, MAL_RETRY_TTL = 5 * 60000;
+  const MAL_RATE_LIMIT_TTL = 60000, MAL_REQUEST_GAP = 2000;
+  const DEFAULTS = { studyIdleMinutes: 5, goalHours: DEFAULT_GOAL_HOURS, malMetadata: true };
   const TAB = makeId();
   const source = /(^|\.)youtube\.com$/i.test(location.hostname) ? 'YouTube' : 'BetterMelon';
   let settings = { ...DEFAULTS, ...GM_getValue(SETTINGS, {}) };
@@ -653,6 +655,7 @@
     .group-info .entry-meta { margin:3px 0; }
     .mal-link { color:#a9c9ff; text-decoration:none; }
     .mal-link:hover { text-decoration:underline; }
+    .mal-retry { margin-left:6px; padding:0; border:0; background:none; color:#a9c9ff; font-size:inherit; text-decoration:underline; }
     .group-body { padding:0 10px 4px; }
     .group-body .entry { background:#202126; }
 
@@ -756,7 +759,7 @@
         <div class="msg" id="goal-status" role="status"></div>
         <div class="note">Automatic tracking requires active Migaku video controls on both BetterMelon and YouTube. This requirement cannot be bypassed by clicking the timer.</div>
         <label class="setting"><span>Study pause idle limit<br><span class="muted">Minutes since last interaction while paused.</span></span><input type="number" id="idle-limit" min="1" max="30" step="1" style="width:70px"></label>
-        <label class="setting"><span><strong>MyAnimeList artwork and details</strong><br><span class="muted">Optional, via Jikan. Sends anime titles only and loads MAL cover images. Cached locally.</span></span><input type="checkbox" id="mal-metadata"></label>
+        <label class="setting"><span><strong>MyAnimeList artwork and details</strong><br><span class="muted">On by default, via Jikan. Sends anime titles only and loads MAL cover images. Turn off to stop lookups.</span></span><input type="checkbox" id="mal-metadata"></label>
         <button class="btn" id="reset-position">Reset counter position</button>
       </details></div>
       <div class="section actions"><button class="btn" id="json">Export JSON</button><button class="btn" id="csv">Export CSV</button><button class="btn" id="import">Import JSON</button><input id="import-file" type="file" accept=".json,application/json" hidden></div>
@@ -1045,7 +1048,10 @@
       c.append(make('span','',d.n>0?(d.n/3600000).toFixed(1)+'h':'—'),area,make('span','',dayDate(d.key).toLocaleDateString('en-GB',{weekday:'short'})));area.append(bar);chart.append(c);
     }
     // Avoid replacing a focused history button while the user is interacting.
-    const signature=entries.map(e=>e.id+':'+Math.floor(total(e)/1000)+':'+e.title+':'+e.day+':'+e.playback_ms+':'+JSON.stringify(e.episode_info||null)).join('|')+'#'+historyMode+'#'+historyLimit;
+    if(settings.malMetadata===true&&now>=malRefreshAt&&document.visibilityState==='visible'){
+      malRefreshAt=Infinity;historyDirty=true;
+    }
+    const signature=entries.map(e=>e.id+':'+Math.floor(total(e)/1000)+':'+e.title+':'+e.day+':'+e.playback_ms+':'+JSON.stringify(e.episode_info||null)).join('|')+'#'+historyMode+'#'+historyLimit+'#'+settings.malMetadata;
     if(($('editor').hidden && !($('history').contains(shadow.activeElement))) && (historyDirty||signature!==lastHistorySignature) && (historyDirty||now-(updateDashboard.lastHistoryAt||0)>=5000)){
       renderHistory(entries);historyDirty=false;lastHistorySignature=signature;updateDashboard.lastHistoryAt=now;
     }
@@ -1126,39 +1132,80 @@
     return cleanMalInfo({id:hit.mal_id,title:hit.title_english||hit.title,image:hit.images?.jpg?.image_url||hit.images?.webp?.image_url,
       score:hit.score});
   }
-  let malBusy=false, nextMalAt=0;
+  let malBusy=false, nextMalAt=0, malRefreshAt=Infinity;
   function malCacheKey(title) { return MAL_PREFIX+shortText(title,240).normalize('NFKC').toLowerCase(); }
   function cachedMal(title) {
     const record=GM_getValue(malCacheKey(title),null);
-    return record && Number.isFinite(record.until) && record.until>Date.now() ? record : null;
+    // Keep successful v1.3.2 lookups but discard its undiagnosed negative cache.
+    return record && Number.isFinite(record.until) && record.until>Date.now() &&
+      (cleanMalInfo(record.info) || typeof record.reason==='string') ? record : null;
+  }
+  function scheduleMalRefresh(at) { malRefreshAt=Math.min(malRefreshAt,at); }
+  function malFailureLabel(reason) {
+    if(reason==='no-match')return 'MAL: no exact title match';
+    if(reason==='rate-limit')return 'MAL: rate limited — retry shortly';
+    if(reason==='timeout')return 'MAL: request timed out';
+    if(reason==='invalid-response')return 'MAL: invalid API response';
+    if(reason==='network')return 'MAL: connection failed';
+    if(/^http-\d{3}$/.test(reason))return 'MAL: HTTP '+reason.slice(5);
+    return 'MAL: request failed';
   }
   function requestMal(title) {
     if(settings.malMetadata!==true || !dashboardOpen || document.visibilityState!=='visible' ||
-       malBusy || Date.now()<nextMalAt || cachedMal(title) || !malTitleKey(title) ||
-       typeof GM_xmlhttpRequest!=='function')return;
-    malBusy=true;nextMalAt=Date.now()+1600;
+       cachedMal(title) || !malTitleKey(title) || typeof GM_xmlhttpRequest!=='function')return;
+    if(malBusy)return; // completion schedules another render
+    const blockedUntil=GM_getValue(MAL_RATE_LIMIT_KEY,0);
+    if(Number.isFinite(blockedUntil))nextMalAt=Math.max(nextMalAt,blockedUntil);
+    if(Date.now()<nextMalAt){scheduleMalRefresh(nextMalAt);return;}
+    malBusy=true;nextMalAt=Date.now()+MAL_REQUEST_GAP;
     const key=malCacheKey(title);
     let completed=false;
-    const finish=(info,ttl)=>{
+    const finish=(info,ttl,reason='')=>{
       if(completed)return;completed=true;malBusy=false;
-      GM_setValue(key,{until:Date.now()+ttl,info});
+      GM_setValue(key,{until:Date.now()+ttl,info,reason});
       historyDirty=true;
-      // Keep requests sequential and refresh only while the dashboard is open.
-      setTimeout(()=>{if(dashboardOpen && document.visibilityState==='visible'){historyDirty=true;updateDashboard();}},1800);
+      // Drive subsequent requests and expired failures even when history is static.
+      scheduleMalRefresh(Math.max(Date.now(),nextMalAt));
     };
+    const fail=reason=>finish(null,MAL_RETRY_TTL,reason);
     try {
-      GM_xmlhttpRequest({method:'GET',url:'https://api.jikan.moe/v4/anime?q='+encodeURIComponent(title)+'&sfw=true&limit=20',
-        anonymous:true,timeout:12000,
+      GM_xmlhttpRequest({method:'GET',url:'https://api.jikan.moe/v4/anime?q='+encodeURIComponent(title)+'&sfw=true&limit=25',
+        anonymous:true,timeout:15000,responseType:'json',headers:{Accept:'application/json'},
         onload:response=>{
-          if(response.status!==200){finish(null,MAL_RETRY_TTL);return;}
+          if(response.status===429){
+            // Back off the entire queue on rate limiting, not just this anime.
+            const retryAfter=String(response.responseHeaders||'').match(/^retry-after:\s*(.+)$/im)?.[1]?.trim();
+            let delay=MAL_RATE_LIMIT_TTL;
+            if(retryAfter){
+              const seconds=Number(retryAfter);
+              const ms=Number.isFinite(seconds)?seconds*1000:Date.parse(retryAfter)-Date.now();
+              if(Number.isFinite(ms))delay=Math.max(delay,ms);
+            }
+            nextMalAt=Math.max(nextMalAt,Date.now()+delay);
+            GM_setValue(MAL_RATE_LIMIT_KEY,nextMalAt);
+            finish(null,delay,'rate-limit');return;
+          }
+          if(response.status!==200){fail(response.status?'http-'+response.status:'network');return;}
           try{
-            const data=JSON.parse(response.responseText), info=matchMalAnime(title,data.data);
-            finish(info,info?MAL_TTL:MAL_MISS_TTL);
-          }catch{finish(null,MAL_RETRY_TTL);}
+            // Violentmonkey returns a decoded object when responseType is json;
+            // keep compatibility with managers returning JSON text.
+            const data=response.response && typeof response.response==='object'
+              ? response.response : JSON.parse(response.responseText||response.response||'');
+            if(!Array.isArray(data?.data)){fail('invalid-response');return;}
+            const info=matchMalAnime(title,data.data);
+            finish(info,info?MAL_TTL:MAL_MISS_TTL,info?'':'no-match');
+          }catch{fail('invalid-response');}
         },
-        onerror:()=>finish(null,MAL_RETRY_TTL),ontimeout:()=>finish(null,MAL_RETRY_TTL),onabort:()=>finish(null,MAL_RETRY_TTL)
+        onerror:()=>fail('network'),ontimeout:()=>fail('timeout'),onabort:()=>fail('network')
       });
-    } catch { finish(null,MAL_RETRY_TTL); }
+    } catch { fail('network'); }
+  }
+  function retryMal(title) {
+    if(settings.malMetadata!==true || !dashboardOpen || document.visibilityState!=='visible')return;
+    const cache=cachedMal(title);
+    if(cache?.info || cache?.reason==='rate-limit' && Date.now()<nextMalAt)return;
+    if(cache)GM_deleteValue(malCacheKey(title));
+    historyDirty=true;renderHistory(records());
   }
   function episodeMetrics(info, full=false) {
     if(!info)return '';
@@ -1180,6 +1227,7 @@
     const cache=enabled?cachedMal(group.label):null;
     const mal=enabled?cleanMalInfo(cache?.info):null;
     if(enabled&&!cache)requestMal(group.label);
+    if(enabled&&cache&&!mal)scheduleMalRefresh(cache.until);
     const row=make('div','group-overview'), copy=make('div','group-info');
     const artwork=mal?.image||fallback;
     if(artwork){
@@ -1201,7 +1249,16 @@
       link.href='https://myanimelist.net/anime/'+mal.id;link.target='_blank';link.rel='noopener noreferrer';
       link.onclick=e=>e.stopPropagation();copy.append(link);
     }else if(enabled){
-      copy.append(make('div','entry-meta',cache?'MAL details unavailable':'MAL details pending…'));
+      const available=typeof GM_xmlhttpRequest==='function';
+      const status=make('div','entry-meta',!available?'MAL: userscript request permission unavailable':
+        cache?malFailureLabel(cache.reason):Date.now()<nextMalAt&&!malBusy?'MAL: waiting to retry…':'MAL: looking up…');
+      if(cache&&available&&cache.reason!=='rate-limit'){
+        const retry=make('button','mal-retry','Retry');
+        retry.type='button';
+        retry.onclick=e=>{e.preventDefault();e.stopPropagation();retryMal(group.label);};
+        status.append(retry);
+      }
+      copy.append(status);
     }
     if(!row.children.length&&!copy.children.length)return null;
     row.append(copy);return row;

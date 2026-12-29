@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.3 — 2026-12-29
+
+- Enable MyAnimeList artwork and rating by default while respecting a saved opt-out.
+- Improve Jikan response handling, discard legacy negative cache entries, and show specific lookup errors with a Retry action.
+- Retry transient failures after five minutes, even when history is static, and respect API rate limits across tabs.
+- Add regression tests for defaults, migration, request parsing, retries and rate-limit handling.
+
 ## 1.3.2 — 2026-12-29
 
 - Add optional MyAnimeList cover art and rating via Jikan, with exact-title matching, privacy-conscious requests, caching and error backoff.

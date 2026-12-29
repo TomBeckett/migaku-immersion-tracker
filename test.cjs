@@ -817,6 +817,7 @@ describe('Episode learning metadata and MyAnimeList artwork', () => {
     assert.equal(requests.length,1);
     assert.equal(h.api.cachedMal('Example Anime').info,null);
     assert.ok(h.api.cachedMal('Example Anime').until>h.now());
+    assert.equal(h.api.cachedMal('Example Anime').reason,'rate-limit');
   });
 
   test('never submits unidentified series titles to the MAL service', () => {
@@ -831,7 +832,7 @@ describe('Episode learning metadata and MyAnimeList artwork', () => {
     assert.equal(requests.length,0);
   });
 
-  test('MAL lookup is opt-in, anonymous, cached and falls back to episode artwork', () => {
+  test('MAL lookup is enabled by default, anonymous, cached and falls back to episode artwork', () => {
     // Arrange
     const h=createHarness();attachEpisodeCard(h);
     h.play();h.advance(5000);h.api.saveRecord(true);
@@ -839,10 +840,9 @@ describe('Episode learning metadata and MyAnimeList artwork', () => {
     h.api.openDashboard();
 
     // Act
-    const beforeOptIn=requests.length;
-    h.field('mal-metadata').checked=true;h.field('mal-metadata').onchange();
+    const enabled=h.field('mal-metadata').checked;
     const request=requests[0],url=new URL(request.url);
-    request.onload({status:200,responseText:JSON.stringify({data:[hit]})});
+    request.onload({status:200,response:{data:[hit]}});
     h.api.renderHistory(h.api.records());
     const overview=h.field('history').children[0].children[0].children[1].children[1];
     const cached=h.api.cachedMal('Example Anime');
@@ -850,15 +850,147 @@ describe('Episode learning metadata and MyAnimeList artwork', () => {
     const fallback=h.field('history').children[0].children[0].children[1].children[1].children[0];
 
     // Assert
-    assert.equal(beforeOptIn,0);
+    assert.equal(enabled,true);
     assert.equal(requests.length,1);
     assert.equal(url.origin,'https://api.jikan.moe');
     assert.equal(url.searchParams.get('q'),'Example Anime');
     assert.deepEqual([...url.searchParams.keys()],['q','sfw','limit']);
     assert.equal(request.anonymous,true);
+    assert.equal(request.responseType,'json');
     assert.equal(cached.info.id,10);
     assert.equal(overview.children[0].src,hit.images.jpg.image_url);
     assert.match(overview.children[1].children[0].textContent,/MAL rating 8.2/);
     assert.match(fallback.src,/bettermelon\.ru/);
+  });
+
+  test('respects a stored MAL opt-out', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([session('a')],{malMetadata:false,goalHours:900})});
+    const requests=[];h.setMalRequest(o=>requests.push(o));
+
+    // Act
+    h.api.openDashboard();
+
+    // Assert
+    assert.equal(h.field('mal-metadata').checked,false);
+    assert.equal(h.api.goalHours(),900);
+    assert.equal(requests.length,0);
+  });
+
+  test('discards undiagnosed legacy failures while retaining successful cached lookups', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([session('a')])});
+    const expires=h.now()+86400000;
+    h.storage.set('p1400.mal.v1.example anime',{until:expires,info:null});
+    h.storage.set('p1400.mal.v1.other anime',{until:expires,info:{id:20,title:'Other Anime'}});
+    const requests=[];h.setMalRequest(o=>requests.push(o));
+
+    // Act
+    h.api.openDashboard();
+
+    // Assert
+    assert.equal(requests.length,1);
+    assert.equal(h.api.cachedMal('Example Anime'),null);
+    assert.equal(h.api.cachedMal('Other Anime').info.id,20);
+  });
+
+  test('accepts JSON text from a userscript manager', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([session('a')])});
+    const requests=[];h.setMalRequest(o=>requests.push(o));
+
+    // Act
+    h.api.openDashboard();
+    requests[0].onload({status:200,responseText:JSON.stringify({data:[hit]})});
+
+    // Assert
+    assert.equal(h.api.cachedMal('Example Anime').info.id,10);
+  });
+
+  test('distinguishes invalid JSON, unmatched title, HTTP error, timeout and connection failure', () => {
+    // Arrange
+    const cases=[
+      ['invalid-response',o=>o.onload({status:200,response:{error:'Unexpected response'}})],
+      ['no-match',o=>o.onload({status:200,response:{data:[]}})],
+      ['http-503',o=>o.onload({status:503})],
+      ['timeout',o=>o.ontimeout()],
+      ['network',o=>o.onerror()]
+    ];
+
+    for(const [reason,complete] of cases){
+      const h=createHarness({storage:sessionStore([session('a')])});
+      const requests=[];h.setMalRequest(o=>requests.push(o));
+
+      // Act
+      h.api.openDashboard();
+      complete(requests[0]);
+
+      // Assert
+      assert.equal(h.api.cachedMal('Example Anime').reason,reason);
+      assert.equal(h.api.cachedMal('Example Anime').info,null);
+      assert.equal(h.api.cachedMal('Example Anime').until-h.now(),reason==='no-match'?86400000:300000);
+    }
+  });
+
+  test('shows a specific error and retries a failed lookup from the row', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([session('a')])});
+    const requests=[];h.setMalRequest(o=>requests.push(o));
+    h.api.openDashboard();
+    requests[0].ontimeout();
+    h.advance(2500);
+    const groupInfo=h.field('history').children[0].children[0].children[1].children[1].children[0];
+    const status=groupInfo.children.at(-1);
+    const retry=status.children[0];
+
+    // Act
+    retry.onclick({preventDefault(){},stopPropagation(){}});
+    requests[1].onload({status:200,response:{data:[hit]}});
+
+    // Assert
+    assert.equal(status.textContent,'MAL: request timed out');
+    assert.equal(retry.textContent,'Retry');
+    assert.equal(requests.length,2);
+    assert.equal(h.api.cachedMal('Example Anime').info.id,10);
+  });
+
+  test('retries a transient error automatically after expiry with static history', () => {
+    // Arrange
+    const h=createHarness({storage:sessionStore([session('a')])});
+    const requests=[];h.setMalRequest(o=>requests.push(o));
+    h.api.openDashboard();
+
+    // Act
+    requests[0].onerror();
+    h.advance(299000);
+    const beforeExpiry=requests.length;
+    h.advance(2000);
+
+    // Assert
+    assert.equal(beforeExpiry,1);
+    assert.equal(requests.length,2);
+  });
+
+  test('rate limits the entire queue and honours Retry-After across tabs', () => {
+    // Arrange
+    const storage=sessionStore([session('a'),session('b',{title:'Other Anime - Episode 1',url:'https://bettermelon.ru/watch/456/1'})]);
+    const h=createHarness({storage});
+    const requests=[];h.setMalRequest(o=>requests.push(o));
+    h.api.openDashboard();
+    requests[0].onload({status:429,responseHeaders:'Retry-After: 90\r\n'});
+
+    // Act
+    h.advance(10000);
+    const another=createHarness({storage});
+    const others=[];another.setMalRequest(o=>others.push(o));
+    another.api.openDashboard();
+    h.advance(79000);
+    const beforeExpiry=requests.length;
+    h.advance(2000);
+
+    // Assert
+    assert.equal(beforeExpiry,1);
+    assert.equal(others.length,0);
+    assert.equal(requests.length,2);
   });
 });
